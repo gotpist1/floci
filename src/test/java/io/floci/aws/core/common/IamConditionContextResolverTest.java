@@ -119,6 +119,50 @@ class IamConditionContextResolverTest {
         assertEquals(List.of("s"), IamConditionContextResolver.formValues(form, "RoleSessionName"));
         assertEquals(List.of(), IamConditionContextResolver.formValues(form, "ExternalId"));
     }
+    /**
+     * A Bedrock inference request is checked with the guardrail it applies as AWS gives
+     * {@code bedrock:GuardrailIdentifier}: its ARN, {@code :} and a numeric version, its ARN alone for the DRAFT
+     * version, read from InvokeModel's headers beside its service tier, and from Converse's {@code guardrailConfig},
+     * which the table gives under Converse's own name though AWS authorizes it as {@code bedrock:InvokeModel}.
+     */
+    @Test
+    void aBedrockGuardrailIsItsArnAndNumericVersionOrItsArnAloneForDraft() {
+        String guardrail = "arn:aws:bedrock:us-east-1:000000000000:guardrail/gr1";
+        ContainerRequestContext invoke = mock(ContainerRequestContext.class);
+        when(invoke.getHeaderString("X-Amzn-Bedrock-GuardrailIdentifier")).thenReturn(guardrail);
+        when(invoke.getHeaderString("X-Amzn-Bedrock-GuardrailVersion")).thenReturn("2");
+        when(invoke.getHeaderString("X-Amzn-Bedrock-Service-Tier")).thenReturn("flex");
+        assertEquals(Map.of("bedrock:GuardrailIdentifier", List.of(guardrail + ":2"),
+                "bedrock:ServiceTier", List.of("flex")), resolver.resolve("bedrock", "bedrock:InvokeModel", invoke));
+        when(invoke.getHeaderString("X-Amzn-Bedrock-GuardrailVersion")).thenReturn("DRAFT");
+        assertEquals(List.of(guardrail),
+                resolver.resolve("bedrock", "bedrock:InvokeModel", invoke).get("bedrock:GuardrailIdentifier"));
+        // The key holds an ARN, which a guardrail named by its id alone gives none of.
+        when(invoke.getHeaderString("X-Amzn-Bedrock-GuardrailIdentifier")).thenReturn("gr1");
+        assertFalse(resolver.resolve("bedrock", "bedrock:InvokeModel", invoke)
+                .containsKey("bedrock:GuardrailIdentifier"));
+
+        ContainerRequestContext converse = mock(ContainerRequestContext.class);
+        when(converse.getProperty(IamEnforcementFilter.RESOLVED_OPERATION_PROPERTY)).thenReturn("bedrock:Converse");
+        when(converse.getProperty("floci.bufferedJsonBody")).thenReturn(json("""
+                {"guardrailConfig":{"guardrailIdentifier":"%s","guardrailVersion":"1"}}""".formatted(guardrail)));
+        when(converse.getHeaderString("X-Amzn-Bedrock-GuardrailIdentifier")).thenReturn(guardrail);
+        when(converse.getHeaderString("X-Amzn-Bedrock-GuardrailVersion")).thenReturn("DRAFT");
+        assertEquals(Map.of("bedrock:GuardrailIdentifier", List.of(guardrail + ":1")),
+                resolver.resolve("bedrock", "bedrock:InvokeModel", converse));
+    }
+
+    /** A SageMaker Runtime invocation is checked with the model its target model header names. */
+    @Test
+    void aSageMakerInvocationIsCheckedWithTheTargetModelItsHeaderNames() {
+        ContainerRequestContext request = mock(ContainerRequestContext.class);
+        when(request.getHeaderString("X-Amzn-SageMaker-Target-Model")).thenReturn("company_a/model.tar.gz");
+        assertEquals(Map.of("sagemaker:TargetModel", List.of("company_a/model.tar.gz")),
+                resolver.resolve("sagemaker", "sagemaker:InvokeEndpoint", request));
+        when(request.getHeaderString("X-Amzn-SageMaker-Target-Model")).thenReturn("");
+        assertNull(resolver.resolve("sagemaker", "sagemaker:InvokeEndpoint", request));
+    }
+
     @Test
     void eksRequestConditionsUseModeledPathsAndLeaveOmissionsAbsent() {
         ContainerRequestContext request = mock(ContainerRequestContext.class);

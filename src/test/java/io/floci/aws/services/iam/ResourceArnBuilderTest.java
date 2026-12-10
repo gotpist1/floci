@@ -2235,6 +2235,9 @@ class ResourceArnBuilderTest {
      */
     @Test
     void sageMakerChecksTheResourceItsNameNames() {
+        // A JSON request is a POST to the root, which no SageMaker Runtime route takes.
+        when(ctx.getMethod()).thenReturn("POST");
+        request("/");
         setJsonBody("{\"ModelName\":\"churn\"}");
         assertEquals(List.of("arn:aws:sagemaker:us-east-1:000000000000:model/churn"),
                 builder.buildResources("sagemaker", "sagemaker:DescribeModel", ctx, "us-east-1", ACCOUNT, "aws"));
