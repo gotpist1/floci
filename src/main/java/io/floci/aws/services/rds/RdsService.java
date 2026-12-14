@@ -3889,7 +3889,9 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
             if (!regionResolver.partitionForRegion(effectiveRegion).equals(arn.partition())) {
                 throw new AwsException("InvalidParameterValue", "Invalid resource name: " + resourceName, 400);
             }
-            if (!effectiveRegion.equals(arn.region())) {
+            // A global cluster is not in a region, so its ARN names none: arn:aws:rds::<account>:global-cluster:<id>.
+            boolean globalCluster = arn.region().isEmpty() && arn.resource().startsWith("global-cluster:");
+            if (!globalCluster && !effectiveRegion.equals(arn.region())) {
                 throw new AwsException("InvalidParameterValue",
                         "ResourceName is not in region " + effectiveRegion + ": " + resourceName, 400);
             }
@@ -3954,6 +3956,20 @@ public class RdsService implements ContainerTeardown, Resettable, ResourceProvid
                     group.setTags(updated);
                     putSubnetGroupForScope(
                             currentAccountId(), effectiveRegion, resourceId, group);
+                });
+            }
+            case "global-cluster" -> {
+                GlobalCluster global = findGlobalCluster(currentAccountId(), resourceId);
+                if (global == null) {
+                    if (storedOnly) {
+                        yield null;
+                    }
+                    throw new AwsException("GlobalClusterNotFoundFault",
+                            "Global cluster '" + resourceId + "' not found", 404);
+                }
+                yield new TagHandle(global.getTags(), updated -> {
+                    global.setTags(updated);
+                    putGlobalCluster(currentAccountId(), global);
                 });
             }
             case "cluster-snapshot" -> {
