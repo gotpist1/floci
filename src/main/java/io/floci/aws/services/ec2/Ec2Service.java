@@ -10902,6 +10902,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             List<IpPermission> next = revokeSources(new ArrayList<>(sg.getIpPermissions()), permissions);
             sg.setIpPermissions(next);
             securityGroups.put(key(region, groupId), sg);
+            pruneRulesToPermissions(region, groupId, false, next);
         }
         reconcilePublishedPortsForGroup(region, groupId);
     }
@@ -10928,6 +10929,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             List<IpPermission> next = revokeSources(new ArrayList<>(sg.getIpPermissionsEgress()), permissions);
             sg.setIpPermissionsEgress(next);
             securityGroups.put(key(region, groupId), sg);
+            pruneRulesToPermissions(region, groupId, true, next);
         }
         reconcileFirewallPolicies(region);
     }
@@ -11012,6 +11014,20 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 sg.setIpPermissions(next);
             }
             securityGroups.put(key(region, groupId), sg);
+        }
+    }
+
+    /**
+     * A revoke by permission edits the group's permissions; the rules DescribeSecurityGroupRules lists are
+     * stored apart, so the ones of that direction whose source no permission records any more go with them.
+     */
+    private void pruneRulesToPermissions(String region, String groupId, boolean egress,
+                                         List<IpPermission> remaining) {
+        for (SecurityGroupRule rule : securityGroupRules.scan(k -> k.startsWith(region + "::"))) {
+            if (groupId.equals(rule.getGroupId()) && rule.isEgress() == egress
+                    && findRecordedPermission(remaining, rule) == null) {
+                securityGroupRules.delete(key(region, rule.getSecurityGroupRuleId()));
+            }
         }
     }
 
