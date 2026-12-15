@@ -18,6 +18,7 @@ import io.floci.aws.services.backup.model.BackupVault;
 import io.floci.aws.services.backup.model.BackupVaultNotifications;
 import io.floci.aws.services.backup.model.Lifecycle;
 import io.floci.aws.services.backup.model.RecoveryPoint;
+import io.floci.aws.services.kms.KmsService;
 import io.floci.aws.services.sns.SnsService;
 import io.floci.aws.services.sqs.model.MessageAttributeValue;
 import io.floci.core.storage.StorageBackend;
@@ -86,6 +87,13 @@ public class BackupService {
         t.setDaemon(true);
         return t;
     });
+
+    /** The account's AWS managed Backup key, which a vault created without a key of its own reports. */
+    private static final String DEFAULT_BACKUP_KEY_ALIAS = "alias/aws/backup";
+
+    /** Absent where a service is built by hand (the unit tests): such a vault then reports no key. */
+    @Inject
+    KmsService kmsService;
 
     @Inject
     public BackupService(StorageFactory storageFactory, EmulatorConfig config, RegionResolver regionResolver,
@@ -170,7 +178,7 @@ public class BackupService {
     public BackupVault createBackupVault(String vaultName, String encryptionKeyArn,
                                          String creatorRequestId, Map<String, String> tags,
                                          String region) {
-        return createVault(new BackupVault(), vaultName, encryptionKeyArn, creatorRequestId, tags, region);
+        return createVault(new BackupVault(), vaultName, withDefaultKey(encryptionKeyArn, region), creatorRequestId, tags, region);
     }
 
     /**
@@ -203,6 +211,13 @@ public class BackupService {
         vault.setMinRetentionDays(minRetentionDays);
         vault.setMaxRetentionDays(maxRetentionDays);
         return createVault(vault, vaultName, encryptionKeyArn, creatorRequestId, tags, region);
+    }
+
+    private String withDefaultKey(String encryptionKeyArn, String region) {
+        if ((encryptionKeyArn != null && !encryptionKeyArn.isBlank()) || kmsService == null) {
+            return encryptionKeyArn;
+        }
+        return kmsService.describeKey(DEFAULT_BACKUP_KEY_ALIAS, region).getArn();
     }
 
     private BackupVault createVault(BackupVault vault, String vaultName, String encryptionKeyArn,
