@@ -783,11 +783,53 @@ public class SnsService implements Resettable, ResourceProvider {
         attrs.put("TopicArn", topicArn);
         attrs.putIfAbsent("DisplayName", "");
         attrs.putIfAbsent("Owner", regionResolver.getAccountId());
-        attrs.putIfAbsent("EffectiveDeliveryPolicy", "{\"http\":{\"defaultHealthyRetryPolicy\":{\"minDelayTarget\":20,\"maxDelayTarget\":20,\"numRetries\":3,\"numMaxDelayRetries\":0,\"numNoDelayRetries\":0,\"numMinDelayRetries\":0,\"backoffFunction\":\"linear\"},\"disableSubscriptionOverrides\":false}}");
+        // a client that sends an empty policy (the AWS provider does) means none: the attribute is absent, not ""
+        if (attrs.containsKey("DeliveryPolicy") && isBlank(attrs.get("DeliveryPolicy"))) {
+            attrs.remove("DeliveryPolicy");
+        }
+        if (isBlank(attrs.get("EffectiveDeliveryPolicy"))) {
+            attrs.put("EffectiveDeliveryPolicy", effectiveDeliveryPolicy(attrs.get("DeliveryPolicy")));
+        }
         if (!attrs.containsKey("Policy") || attrs.get("Policy") == null || attrs.get("Policy").isBlank()) {
             attrs.put("Policy", defaultTopicPolicy(topicArn, regionResolver.getAccountId()).toString());
         }
         return attrs;
+    }
+
+    private static final String DEFAULT_DELIVERY_POLICY = "{\"http\":{\"defaultHealthyRetryPolicy\":{\"minDelayTarget\":20,"
+            + "\"maxDelayTarget\":20,\"numRetries\":3,\"numMaxDelayRetries\":0,\"numNoDelayRetries\":0,\"numMinDelayRetries\":0,"
+            + "\"backoffFunction\":\"linear\"},\"disableSubscriptionOverrides\":false}}";
+
+    /** AWS's default delivery policy with the topic's own {@code DeliveryPolicy}, when it has one, laid over it. */
+    private String effectiveDeliveryPolicy(String deliveryPolicy) {
+        if (isBlank(deliveryPolicy)) {
+            return DEFAULT_DELIVERY_POLICY;
+        }
+        try {
+            JsonNode own = objectMapper.readTree(deliveryPolicy);
+            if (!(own instanceof ObjectNode ownObject)) {
+                return DEFAULT_DELIVERY_POLICY;
+            }
+            ObjectNode merged = (ObjectNode) objectMapper.readTree(DEFAULT_DELIVERY_POLICY);
+            overlay(merged, ownObject);
+            return objectMapper.writeValueAsString(merged);
+        } catch (JacksonException e) {
+            return DEFAULT_DELIVERY_POLICY;
+        }
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private static void overlay(ObjectNode base, ObjectNode over) {
+        over.properties().forEach(entry -> {
+            if (entry.getValue() instanceof ObjectNode overChild && base.get(entry.getKey()) instanceof ObjectNode baseChild) {
+                overlay(baseChild, overChild);
+            } else {
+                base.set(entry.getKey(), entry.getValue());
+            }
+        });
     }
 
     /**
