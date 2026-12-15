@@ -209,6 +209,7 @@ public class SnsService implements Resettable, ResourceProvider {
     private final HttpClient httpClient;
     private final SnsMessageSigner messageSigner;
     private final Map<String, Instant> fifoDeduplicationCache = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> fifoSequenceNumbers = new ConcurrentHashMap<>();
     private final RetryScheduler retryScheduler;
     // HTTP and HTTPS retries waiting on the scheduler, bounded so a failing endpoint cannot pile them up.
     private final Set<PendingRetry> pendingRetries = ConcurrentHashMap.newKeySet();
@@ -1360,6 +1361,17 @@ public class SnsService implements Resettable, ResourceProvider {
                           String subject, String messageStructure,
                           Map<String, MessageAttributeValue> messageAttributes,
                           String messageGroupId, String messageDeduplicationId, String region) {
+        return publishWithSequenceNumber(topicArn, targetArn, phoneNumber, message, subject, messageStructure,
+                messageAttributes, messageGroupId, messageDeduplicationId, region).messageId();
+    }
+
+    /** What Publish answers: the message id, and for a message published to a FIFO topic its sequence number. */
+    public record PublishResult(String messageId, String sequenceNumber) {}
+
+    public PublishResult publishWithSequenceNumber(String topicArn, String targetArn, String phoneNumber, String message,
+                                                   String subject, String messageStructure,
+                                                   Map<String, MessageAttributeValue> messageAttributes,
+                                                   String messageGroupId, String messageDeduplicationId, String region) {
         if (topicArn == null && targetArn == null && phoneNumber == null) {
             throw new AwsException("InvalidParameter", "TopicArn or TargetArn is required.", 400);
         }
@@ -1373,13 +1385,13 @@ public class SnsService implements Resettable, ResourceProvider {
         if (phoneNumber != null) {
             checkContent(message, subject, messageAttributes);
             requireWithinMaxMessageSize(payloadSize, DEFAULT_MAX_MESSAGE_SIZE);
-            return recordSms(phoneNumber, message, subject, region);
+            return new PublishResult(recordSms(phoneNumber, message, subject, region), null);
         }
 
         String effectiveArn = topicArn != null ? topicArn : targetArn;
         if (isEndpointArn(effectiveArn)) {
-            return publishToEndpoint(effectiveArn, message, subject, messageStructure,
-                    messageAttributes, payloadSize, region);
+            return new PublishResult(publishToEndpoint(effectiveArn, message, subject, messageStructure,
+                    messageAttributes, payloadSize, region), null);
         }
         if (isPlatformApplicationArn(effectiveArn)) {
             throw new AwsException("InvalidParameter",
@@ -1413,7 +1425,7 @@ public class SnsService implements Resettable, ResourceProvider {
         return RequestScopes.callAs(owner, fanOut);
     }
 
-    private String publishToTopic(Topic topic, String effectiveArn, int payloadSize, String message,
+    private PublishResult publishToTopic(Topic topic, String effectiveArn, int payloadSize, String message,
                                   String subject, String messageStructure,
                                   Map<String, MessageAttributeValue> messageAttributes,
                                   String messageGroupId, String messageDeduplicationId, String region) {
@@ -1428,7 +1440,7 @@ public class SnsService implements Resettable, ResourceProvider {
         String dedupId = deduplicationId(message, messageDeduplicationId, isFifo && contentBased);
         if (isFifo && isDuplicate(effectiveArn, messageGroupId, dedupId, isGroupScopedDeduplication(topic))) {
             LOG.debugv("FIFO dedup: skipping duplicate for topic {0}, dedupId {1}", effectiveArn, dedupId);
-            return UUID.randomUUID().toString();
+            return new PublishResult(UUID.randomUUID().toString(), nextSequenceNumber(effectiveArn));
         }
 
         String messageId = UUID.randomUUID().toString();
@@ -1452,7 +1464,13 @@ public class SnsService implements Resettable, ResourceProvider {
                     messageStructure);
         }
         LOG.debugv("Published message {0} to topic {1}", messageId, effectiveArn);
-        return messageId;
+        return new PublishResult(messageId, isFifo ? nextSequenceNumber(effectiveArn) : null);
+    }
+
+    /** A FIFO topic numbers its messages in the order it takes them: a long number that only grows, as a string. */
+    private String nextSequenceNumber(String topicArn) {
+        long next = fifoSequenceNumbers.computeIfAbsent(topicArn, k -> new AtomicLong()).incrementAndGet();
+        return String.format("%020d", next);
     }
 
     private static String deduplicationId(String message, String requestedId, boolean contentBased) {

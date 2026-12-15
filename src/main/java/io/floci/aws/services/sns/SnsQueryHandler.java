@@ -375,10 +375,11 @@ public class SnsQueryHandler {
         }
 
         try {
-            String messageId = snsService.publish(topicArn, targetArn, phoneNumber, message, subject,
-                    messageStructure, attributes, messageGroupId, messageDeduplicationId, region);
+            SnsService.PublishResult published = snsService.publishWithSequenceNumber(topicArn, targetArn, phoneNumber,
+                    message, subject, messageStructure, attributes, messageGroupId, messageDeduplicationId, region);
 
-            String result = new XmlBuilder().elem("MessageId", messageId).build();
+            String result = new XmlBuilder().elem("MessageId", published.messageId())
+                    .elem("SequenceNumber", published.sequenceNumber()).build();
             return Response.ok(AwsQueryResponse.envelope("Publish", AwsNamespaces.SNS, result)).build();
         } catch (AwsException e) {
             return xmlErrorResponse(e);

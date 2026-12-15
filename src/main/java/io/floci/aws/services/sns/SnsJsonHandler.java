@@ -300,10 +300,13 @@ public class SnsJsonHandler {
 
         Map<String, MessageAttributeValue> attributes = SnsMessageAttributes.parse(request.path("MessageAttributes"));
 
-        String messageId = snsService.publish(topicArn, targetArn, phoneNumber, message, subject,
-                messageStructure, attributes, messageGroupId, messageDeduplicationId, region);
+        SnsService.PublishResult published = snsService.publishWithSequenceNumber(topicArn, targetArn, phoneNumber, message,
+                subject, messageStructure, attributes, messageGroupId, messageDeduplicationId, region);
         ObjectNode response = objectMapper.createObjectNode();
-        response.put("MessageId", messageId);
+        response.put("MessageId", published.messageId());
+        if (published.sequenceNumber() != null) {
+            response.put("SequenceNumber", published.sequenceNumber());
+        }
         return Response.ok(response).build();
     }
 
