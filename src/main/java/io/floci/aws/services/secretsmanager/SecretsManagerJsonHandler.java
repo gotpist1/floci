@@ -245,7 +245,9 @@ public class SecretsManagerJsonHandler {
         SecretsManagerService.validateSecretName(name);
         String secretString = request.has("SecretString") ? JsonNodes.asText(request.path("SecretString")) : null;
         String secretBinary = request.has("SecretBinary") ? JsonNodes.asText(request.path("SecretBinary")) : null;
-        String description = request.has("Description") ? JsonNodes.asText(request.path("Description")) : null;
+        // CreateSecret with an empty description makes a secret without one (the AWS provider sends "" when none is set)
+        String description = request.has("Description") && !JsonNodes.asText(request.path("Description")).isEmpty()
+                ? JsonNodes.asText(request.path("Description")) : null;
         String kmsKeyId = request.has("KmsKeyId") ? JsonNodes.asText(request.path("KmsKeyId")) : null;
         String clientRequestToken = request.hasNonNull("ClientRequestToken")
                 ? JsonNodes.asText(request.path("ClientRequestToken")) : null;
