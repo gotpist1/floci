@@ -332,12 +332,23 @@ public class StepFunctionsJsonHandler {
         return "METADATA_ONLY".equals(includedData);
     }
 
+    /**
+     * A logging configuration reports {@code includeExecutionData} when the request left it out, as false: the AWS
+     * SDKs do not send a false boolean, so a client that keeps execution data out of the logs sends nothing.
+     */
+    private static JsonNode withIncludeExecutionData(JsonNode logging) {
+        if (logging instanceof ObjectNode object && !object.has("includeExecutionData")) {
+            return object.deepCopy().put("includeExecutionData", false);
+        }
+        return logging;
+    }
+
     /** The definition, role and settings DescribeStateMachine and DescribeStateMachineForExecution share. */
     private static void putConfiguration(ObjectNode response, StateMachine sm, boolean metadataOnly) {
         response.put("definition", metadataOnly ? "{}" : sm.getDefinition());
         response.put("roleArn", sm.getRoleArn());
         if (sm.getLoggingConfiguration() != null) {
-            response.set("loggingConfiguration", sm.getLoggingConfiguration());
+            response.set("loggingConfiguration", withIncludeExecutionData(sm.getLoggingConfiguration()));
         }
         if (sm.getTracingConfiguration() != null) {
             response.set("tracingConfiguration", sm.getTracingConfiguration());
