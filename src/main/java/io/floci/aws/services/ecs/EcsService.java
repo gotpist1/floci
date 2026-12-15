@@ -818,13 +818,33 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
         if (request.getSettings() != null && !request.getSettings().isEmpty()) {
             cluster.setSettings(new ArrayList<>(request.getSettings()));
         }
-        cluster.setConfiguration(request.getConfiguration());
+        cluster.setConfiguration(withExecuteCommandDefaults(request.getConfiguration()));
         cluster.setServiceConnectDefaults(request.getServiceConnectDefaults());
         cluster.setCapacityProviders(request.getCapacityProviders());
         cluster.setDefaultCapacityProviderStrategy(request.getDefaultCapacityProviderStrategy());
         clusters.put(key, cluster);
         LOG.infov("Created ECS cluster: {0} in {1}", name, region);
         return cluster;
+    }
+
+    /**
+     * A cluster's execute-command log configuration reports {@code cloudWatchEncryptionEnabled} even when the request
+     * left it out, as false: the AWS SDKs do not send a false boolean, so a client that turned it off sends nothing,
+     * and then expects the false back.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> withExecuteCommandDefaults(Map<String, Object> configuration) {
+        if (configuration == null || !(configuration.get("executeCommandConfiguration") instanceof Map<?, ?> exec)
+                || !(exec.get("logConfiguration") instanceof Map<?, ?> logs)) {
+            return configuration;
+        }
+        Map<String, Object> filledLogs = new LinkedHashMap<>((Map<String, Object>) logs);
+        filledLogs.putIfAbsent("cloudWatchEncryptionEnabled", Boolean.FALSE);
+        Map<String, Object> filledExec = new LinkedHashMap<>((Map<String, Object>) exec);
+        filledExec.put("logConfiguration", filledLogs);
+        Map<String, Object> filled = new LinkedHashMap<>(configuration);
+        filled.put("executeCommandConfiguration", filledExec);
+        return filled;
     }
 
     public List<EcsCluster> describeClusters(List<String> clusterIds, String region) {
@@ -984,7 +1004,7 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
             cluster.setSettings(settings);
         }
         if (configuration != null) {
-            cluster.setConfiguration(configuration);
+            cluster.setConfiguration(withExecuteCommandDefaults(configuration));
         }
         if (serviceConnectDefaults != null) {
             cluster.setServiceConnectDefaults(serviceConnectDefaults);
