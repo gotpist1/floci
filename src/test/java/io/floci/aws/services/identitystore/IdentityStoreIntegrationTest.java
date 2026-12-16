@@ -51,6 +51,13 @@ class IdentityStoreIntegrationTest {
         json("AWSIdentityStore.GetUserId",
                 "{\"IdentityStoreId\":\"" + STORE + "\",\"AlternateIdentifier\":{\"UniqueAttribute\":{\"AttributePath\":\"userName\",\"AttributeValue\":\"admin@example.com\"}}}")
                 .statusCode(200).body("UserId", equalTo(user));
+        // the AWS provider asks by the capitalised path
+        json("AWSIdentityStore.GetGroupId",
+                "{\"IdentityStoreId\":\"" + STORE + "\",\"AlternateIdentifier\":{\"UniqueAttribute\":{\"AttributePath\":\"DisplayName\",\"AttributeValue\":\"PlatformAdmins\"}}}")
+                .statusCode(200).body("GroupId", equalTo(group));
+        json("AWSIdentityStore.GetUserId",
+                "{\"IdentityStoreId\":\"" + STORE + "\",\"AlternateIdentifier\":{\"UniqueAttribute\":{\"AttributePath\":\"UserName\",\"AttributeValue\":\"admin@example.com\"}}}")
+                .statusCode(200).body("UserId", equalTo(user));
 
         json("AWSIdentityStore.UpdateGroup",
                 "{\"IdentityStoreId\":\"" + STORE + "\",\"GroupId\":\"" + group + "\",\"Operations\":[{\"AttributePath\":\"description\",\"AttributeValue\":\"Updated\"}]}")

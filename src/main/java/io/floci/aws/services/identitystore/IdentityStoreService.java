@@ -459,7 +459,7 @@ public class IdentityStoreService implements Resettable {
         validateAlternateUnion(alternate);
         JsonNode unique = alternate.get("UniqueAttribute");
         if (unique != null) {
-            if (!"displayName".equals(text(unique, "AttributePath"))) {
+            if (!"displayName".equalsIgnoreCase(text(unique, "AttributePath"))) {
                 throw validation("The only supported unique group attribute path is displayName.");
             }
             JsonNode value = unique.get("AttributeValue");
@@ -485,11 +485,11 @@ public class IdentityStoreService implements Resettable {
             if (value == null || !value.isString()) {
                 throw validation("AlternateIdentifier.UniqueAttribute.AttributeValue must be a string.");
             }
-            if ("userName".equals(path)) {
+            if ("userName".equalsIgnoreCase(path)) {
                 return listUsersAll(storeId, value.stringValue(null)).stream().findFirst()
                         .orElseThrow(() -> notFound("User not found."));
             }
-            if ("emails.value".equals(path)) {
+            if ("emails.value".equalsIgnoreCase(path)) {
                 return scanUsers(storeId).stream()
                         .filter(user -> arrayHasValue(user.attributes().get("Emails"), "Value", value.stringValue(null)))
                         .findFirst()
