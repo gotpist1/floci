@@ -78,6 +78,7 @@ public class Ec2QueryHandler {
     private final Ec2PrivateLinkService privateLink;
     private final Ec2PrivateLinkHandler privateLinkHandler;
     private final Ec2CustomerGatewayHandler customerGatewayHandler;
+    private final Ec2VpnHandler vpnHandler;
 
     @Inject
     public Ec2QueryHandler(Ec2Service service, EmulatorConfig config, FlowLogService flowLogService,
@@ -85,7 +86,7 @@ public class Ec2QueryHandler {
                            Ec2BlockPublicAccessService blockPublicAccessService,
                            Ec2IpamService ipamService, RegionResolver regionResolver,
                            Ec2ClientVpnService clientVpnService, Ec2PrivateLinkService privateLink,
-                           Ec2CustomerGatewayService customerGateways) {
+                           Ec2CustomerGatewayService customerGateways, Ec2VpnService vpnService) {
         this.service = service;
         this.config = config;
         this.flowLogService = flowLogService;
@@ -98,6 +99,18 @@ public class Ec2QueryHandler {
         this.privateLinkHandler = privateLink == null ? null : new Ec2PrivateLinkHandler(privateLink, service);
         this.customerGatewayHandler = customerGateways == null ? null
                 : new Ec2CustomerGatewayHandler(customerGateways, service);
+        this.vpnHandler = vpnService == null ? null : new Ec2VpnHandler(vpnService, service);
+    }
+
+    /** For unit tests that exercise no Site-to-Site VPN operation. */
+    public Ec2QueryHandler(Ec2Service service, EmulatorConfig config, FlowLogService flowLogService,
+                           Ec2EbsEncryptionService ebsEncryptionService,
+                           Ec2BlockPublicAccessService blockPublicAccessService,
+                           Ec2IpamService ipamService, RegionResolver regionResolver,
+                           Ec2ClientVpnService clientVpnService, Ec2PrivateLinkService privateLink,
+                           Ec2CustomerGatewayService customerGateways) {
+        this(service, config, flowLogService, ebsEncryptionService, blockPublicAccessService, ipamService,
+                regionResolver, clientVpnService, privateLink, customerGateways, null);
     }
 
     /** For unit tests that exercise no Client VPN, VPC endpoint service or customer gateway operation. */
@@ -106,7 +119,7 @@ public class Ec2QueryHandler {
                            Ec2BlockPublicAccessService blockPublicAccessService,
                            Ec2IpamService ipamService, RegionResolver regionResolver) {
         this(service, config, flowLogService, ebsEncryptionService, blockPublicAccessService, ipamService,
-                regionResolver, null, null, null);
+                regionResolver, null, null, null, null);
     }
 
     public Response handle(String action, MultivaluedMap<String, String> params, String region) {
@@ -305,10 +318,24 @@ public class Ec2QueryHandler {
                 case "DeleteInternetGateway" -> handleDeleteInternetGateway(params, region);
                 case "AttachInternetGateway" -> handleAttachInternetGateway(params, region);
                 case "DetachInternetGateway" -> handleDetachInternetGateway(params, region);
-                // VPN Gateways. There is no VPN gateway model; an empty set is
-                // AWS-accurate for an account without VPN gateways and unblocks the
-                // CDK VPC context provider, which always issues this describe.
-                case "DescribeVpnGateways" -> handleDescribeVpnGateways(params);
+                // Site-to-Site VPN: virtual private gateways, connections and route propagation
+                case "CreateVpnGateway" -> vpnHandler.createGateway(params, region,
+                        parseTagsForResource(params, "vpn-gateway", Set.of("vpn-gateway")));
+                case "DescribeVpnGateways" -> vpnHandler.describeGateways(params, region);
+                case "AttachVpnGateway" -> vpnHandler.attachGateway(params, region);
+                case "DetachVpnGateway" -> vpnHandler.detachGateway(params, region);
+                case "DeleteVpnGateway" -> vpnHandler.deleteGateway(params, region);
+                case "EnableVgwRoutePropagation" -> vpnHandler.enablePropagation(params, region);
+                case "DisableVgwRoutePropagation" -> vpnHandler.disablePropagation(params, region);
+                case "CreateVpnConnection" -> vpnHandler.createConnection(params, region,
+                        parseTagsForResource(params, "vpn-connection", Set.of("vpn-connection")));
+                case "DescribeVpnConnections" -> vpnHandler.describeConnections(params, region);
+                case "ModifyVpnTunnelOptions" -> vpnHandler.modifyTunnelOptions(params, region);
+                case "ModifyVpnConnectionOptions" -> vpnHandler.modifyConnectionOptions(params, region);
+                case "ModifyVpnConnection" -> vpnHandler.modifyConnection(params, region);
+                case "CreateVpnConnectionRoute" -> vpnHandler.createConnectionRoute(params, region);
+                case "DeleteVpnConnectionRoute" -> vpnHandler.deleteConnectionRoute(params, region);
+                case "DeleteVpnConnection" -> vpnHandler.deleteConnection(params, region);
                 // Customer Gateways
                 case "CreateCustomerGateway" -> customerGatewayHandler.create(params, region,
                         parseTagsForResource(params, "customer-gateway", Set.of("customer-gateway")));
@@ -4839,12 +4866,6 @@ public class Ec2QueryHandler {
         return xmlResponse(xml.build());
     }
 
-    private Response handleDescribeVpnGateways(MultivaluedMap<String, String> p) {
-        checkDryRun(p);
-        service.describeVpnGatewayIds(getList(p, "VpnGatewayId"), getFiltersList(p));
-        return emptyDescribeResponse("DescribeVpnGateways", "vpnGatewaySet");
-    }
-
     private Response handleDescribeRouteTables(MultivaluedMap<String, String> p, String region) {
         List<String> ids = getList(p, "RouteTableId");
         List<Map.Entry<String, List<String>>> filters = getFiltersList(p);
@@ -6615,7 +6636,11 @@ public class Ec2QueryHandler {
                     .elem("origin", r.getOrigin())
                     .end("item");
         }
-        xml.end("routeSet").start("associationSet");
+        xml.end("routeSet").start("propagatingVgwSet");
+        for (String vgwId : rt.getPropagatingVgws()) {
+            xml.start("item").elem("gatewayId", vgwId).end("item");
+        }
+        xml.end("propagatingVgwSet").start("associationSet");
         for (RouteTableAssociation assoc : rt.getAssociations()) {
             xml.start("item")
                     .elem("routeTableAssociationId", assoc.getRouteTableAssociationId())
