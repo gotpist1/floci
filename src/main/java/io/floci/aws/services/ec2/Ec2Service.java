@@ -277,9 +277,6 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     // bound, but allow enough time for that legitimate cold-start path before cancellation.
     private static final Duration CONTAINER_LAUNCH_TIMEOUT = Duration.ofMinutes(5);
     private static final long CONTAINER_LAUNCH_POLL_MILLIS = 50;
-    private static final Set<String> VPN_GATEWAY_FILTERS = Set.of(
-            "amazon-side-asn", "attachment.state", "attachment.vpc-id", "availability-zone",
-            "state", "tag-key", "tag-value", "type", "vpn-gateway-id");
     /**
      * The filter names DescribeVpcs documents, plus three undocumented aliases matchesFilters
      * already honours and real EC2 accepts: "cidr-block", "isDefault" and "tag-value". Being more
@@ -448,6 +445,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     // Only the CDI constructor receives it; null on the hand-built constructors, which tag every
     // id of a type they do not model.
     private jakarta.enterprise.inject.Instance<Ec2TaggableResourceProvider> taggableResourceProviders;
+    // As above: only the CDI constructor receives it, and without it a gateway id a route names is stored as given.
+    private jakarta.enterprise.inject.Instance<Ec2RouteTargetProvider> routeTargetProviders;
 
     public void addRouteTableListener(VpcRouteTableListener listener) {
         if (listener != null && !this.routeTableListeners.contains(listener)) {
@@ -816,7 +815,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                       jakarta.enterprise.inject.Instance<Ec2LaunchTemplateSelections> launchTemplateSelections,
                       RegionResolver regionResolver, RamService ramService, Clock clock,
                       VpcPeeringRouters peeringRouters, TransitGatewayRouters transitGatewayRouters,
-                      jakarta.enterprise.inject.Instance<Ec2TaggableResourceProvider> taggableResourceProviders) {
+                      jakarta.enterprise.inject.Instance<Ec2TaggableResourceProvider> taggableResourceProviders,
+                      jakarta.enterprise.inject.Instance<Ec2RouteTargetProvider> routeTargetProviders) {
         this(config, containerManager, portForwardManager, amiImageResolver, imageCatalog,
                 instanceTypeCatalog, storageFactory, requestContextInstance, iamService, volumeBlockDeviceManager,
                 ramService);
@@ -829,6 +829,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         this.ebsEncryptionService = ebsEncryptionService;
         this.vpcDependencyProviders = vpcDependencyProviders;
         this.taggableResourceProviders = taggableResourceProviders;
+        this.routeTargetProviders = routeTargetProviders;
         this.resourceGroupsServices = resourceGroupsServices;
         this.launchTemplateSelections = launchTemplateSelections;
         this.regionResolver = regionResolver;
@@ -8846,21 +8847,6 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 .collect(Collectors.toList());
     }
 
-    public List<String> describeVpnGatewayIds(
-            List<String> gatewayIds, Map<String, List<String>> filters) {
-        return describeVpnGatewayIds(gatewayIds, filterList(filters));
-    }
-
-    List<String> describeVpnGatewayIds(
-            List<String> gatewayIds, List<Map.Entry<String, List<String>>> filters) {
-        requireSupportedFilters(filterNames(filters), VPN_GATEWAY_FILTERS);
-        if (!gatewayIds.isEmpty()) {
-            throw new AwsException("InvalidVpnGatewayID.NotFound",
-                    "The vpnGateway ID '" + gatewayIds.getFirst() + "' does not exist", 400);
-        }
-        return List.of();
-    }
-
     // ─── Egress-only Internet Gateways ─────────────────────────────────────────
 
     // Created already attached: AWS has no attach/detach call for this gateway, the VPC is fixed at creation.
@@ -14104,7 +14090,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             return false;
         }
         for (Ec2TaggableResourceProvider provider : taggableResourceProviders) {
-            if (provider.resourceIdPrefix().equals(prefix)) {
+            if (provider.resourceIdPrefixes().contains(prefix)) {
                 provider.requireResource(region, resourceId);
                 return true;
             }
@@ -14504,6 +14490,12 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         }
         if (resourceId.startsWith("cgw-")) {
             return "customer-gateway";
+        }
+        if (resourceId.startsWith("vgw-")) {
+            return "vpn-gateway";
+        }
+        if (resourceId.startsWith("vpn-")) {
+            return "vpn-connection";
         }
         if (resourceId.startsWith("rtb-")) {
             return "route-table";
@@ -15899,6 +15891,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         ensureDefaultResources(region);
         synchronized (lockFor(key(region, routeTableId))) {
             RouteTable current = getRequiredRouteTable(region, routeTableId);
+            requireRoutableGateway(region, current, gatewayId);
             List<Route> next = new ArrayList<>(current.getRoutes());
             // A destination identifies a route: ReplaceRoute matches the first copy and DeleteRoute
             // removes every copy, so a table holding two routes with the same destination has no
@@ -16045,6 +16038,9 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             requireTransitGatewayIdForm(transitGatewayId);
             requireCoreNetworkArnForm(coreNetworkArn);
             requireAttachedTransitGateway(region, current, transitGatewayId);
+            if (!localTarget) {
+                requireRoutableGateway(region, current, gatewayId);
+            }
 
             // The target the request does not name is cleared rather than carried over from the
             // route being replaced.
@@ -16119,6 +16115,83 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
      */
     private static boolean isLocalRoute(Route route) {
         return "CreateRouteTable".equals(route.getOrigin());
+    }
+
+    /**
+     * A gateway id a route names that another EC2 service models (a virtual private gateway) must exist and be attached
+     * to the route table's VPC; any other id is stored as given.
+     */
+    private void requireRoutableGateway(String region, RouteTable table, String gatewayId) {
+        if (!isSet(gatewayId) || routeTargetProviders == null) {
+            return;
+        }
+        for (Ec2RouteTargetProvider provider : routeTargetProviders) {
+            if (provider.handlesGateway(gatewayId)) {
+                provider.requireRoutable(region, table.getVpcId(), table.getRouteTableId(), gatewayId);
+                return;
+            }
+        }
+    }
+
+    /** The VPC a route table belongs to; an unknown table fails with {@code InvalidRouteTableID.NotFound}. */
+    public String routeTableVpcId(String region, String routeTableId) {
+        ensureDefaultResources(region);
+        return getRequiredRouteTable(region, routeTableId).getVpcId();
+    }
+
+    /**
+     * Adds or removes a virtual private gateway among the ones whose routes propagate into a route table. The gateway
+     * is checked by {@code check} under the table's lock, with the table's VPC.
+     */
+    public void setVgwRoutePropagation(String region, String routeTableId, String gatewayId, boolean enabled,
+                                       Consumer<String> check) {
+        ensureDefaultResources(region);
+        synchronized (lockFor(key(region, routeTableId))) {
+            RouteTable current = getRequiredRouteTable(region, routeTableId);
+            check.accept(current.getVpcId());
+            List<String> next = new ArrayList<>(current.getPropagatingVgws());
+            boolean changed = enabled ? !next.contains(gatewayId) && next.add(gatewayId) : next.remove(gatewayId);
+            if (changed) {
+                current.setPropagatingVgws(next);
+                routeTables.put(key(region, routeTableId), current);
+            }
+        }
+    }
+
+    /**
+     * A virtual private gateway left a VPC: its routes there become blackholes, as AWS keeps a route whose target is
+     * not available, and the gateway stops propagating into the VPC's route tables. {@code attached} is the reverse
+     * for the routes: they are active again once it is attached to the VPC again.
+     */
+    public void setVgwAttachment(String region, String vpcId, String gatewayId, boolean attached) {
+        ensureDefaultResources(region);
+        for (RouteTable table : routeTables.scan(k -> k.startsWith(region + "::"))) {
+            if (!vpcId.equals(table.getVpcId())) {
+                continue;
+            }
+            String tableKey = key(region, table.getRouteTableId());
+            synchronized (lockFor(tableKey)) {
+                RouteTable current = routeTables.get(tableKey).orElse(null);
+                if (current == null) {
+                    continue;
+                }
+                boolean changed = false;
+                for (Route route : current.getRoutes()) {
+                    if (gatewayId.equals(route.getGatewayId())
+                            && !(attached ? "active" : "blackhole").equals(route.getState())) {
+                        route.setState(attached ? "active" : "blackhole");
+                        changed = true;
+                    }
+                }
+                if (!attached && current.getPropagatingVgws().remove(gatewayId)) {
+                    changed = true;
+                }
+                if (changed) {
+                    routeTables.put(tableKey, current);
+                    notifyRouteTableUpdated(region, current);
+                }
+            }
+        }
     }
 
     private RouteTable getRequiredRouteTable(String region, String routeTableId) {
