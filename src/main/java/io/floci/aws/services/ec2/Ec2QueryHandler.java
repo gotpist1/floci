@@ -56,7 +56,7 @@ public class Ec2QueryHandler {
      * (which stores the egress-only gateway, so leaves it out) and ReplaceRoute.
      */
     private static final List<String> UNSUPPORTED_ROUTE_TARGETS = List.of(
-            "CarrierGatewayId", "CoreNetworkArn", "EgressOnlyInternetGatewayId",
+            "CarrierGatewayId", "EgressOnlyInternetGatewayId",
             "LocalGatewayId", "OdbNetworkArn", "VpcEndpointId");
 
     /**
@@ -4910,7 +4910,7 @@ public class Ec2QueryHandler {
                 .filter(target -> !"EgressOnlyInternetGatewayId".equals(target) && p.getFirst(target) != null)
                 .toList();
         service.createRoute(region, rtId, dest, destIpv6, destPrefixList, gwId, natGwId, eigwId, pcxId,
-                instanceId, networkInterfaceId, transitGatewayId, unmodeledTargets);
+                instanceId, networkInterfaceId, transitGatewayId, p.getFirst("CoreNetworkArn"), unmodeledTargets);
         return booleanResponse("CreateRoute");
     }
 
@@ -4928,7 +4928,7 @@ public class Ec2QueryHandler {
         List<String> unmodeledTargets = UNSUPPORTED_ROUTE_TARGETS.stream()
                 .filter(target -> p.getFirst(target) != null).toList();
         service.replaceRoute(region, rtId, dest, destIpv6, destPrefixList, gwId, natGwId, pcxId,
-                instanceId, networkInterfaceId, transitGatewayId, unmodeledTargets,
+                instanceId, networkInterfaceId, transitGatewayId, p.getFirst("CoreNetworkArn"), unmodeledTargets,
                 Boolean.parseBoolean(p.getFirst("LocalTarget")), dryRun(p));
         return booleanResponse("ReplaceRoute");
     }
@@ -6620,6 +6620,7 @@ public class Ec2QueryHandler {
                     .elem("egressOnlyInternetGatewayId", r.getEgressOnlyInternetGatewayId())
                     .elem("vpcPeeringConnectionId", r.getVpcPeeringConnectionId())
                     .elem("transitGatewayId", r.getTransitGatewayId())
+                    .elem("coreNetworkArn", r.getCoreNetworkArn())
                     .elem("state", r.getState())
                     .elem("origin", r.getOrigin())
                     .end("item");

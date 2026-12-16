@@ -112,6 +112,7 @@ import software.amazon.awssdk.services.marketplacereporting.MarketplaceReporting
 import software.amazon.awssdk.services.mq.MqClient;
 import software.amazon.awssdk.services.neptune.NeptuneClient;
 import software.amazon.awssdk.services.networkfirewall.NetworkFirewallClient;
+import software.amazon.awssdk.services.networkmanager.NetworkManagerClient;
 import software.amazon.awssdk.services.oam.OamClient;
 import software.amazon.awssdk.services.observabilityadmin.ObservabilityAdminClient;
 import software.amazon.awssdk.services.opensearch.OpenSearchClient;
@@ -1939,6 +1940,15 @@ public final class TestFixtures {
         return BackupClient.builder()
                 .endpointOverride(ENDPOINT)
                 .region(REGION)
+                .credentialsProvider(CREDENTIALS)
+                .build();
+    }
+
+    /** Network Manager is a global service whose endpoint Region is us-west-2. */
+    public static NetworkManagerClient networkManagerClient() {
+        return NetworkManagerClient.builder()
+                .endpointOverride(ENDPOINT)
+                .region(Region.US_WEST_2)
                 .credentialsProvider(CREDENTIALS)
                 .build();
     }

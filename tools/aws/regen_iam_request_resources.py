@@ -480,7 +480,7 @@ NAMESPACES = ("access-analyzer", "account", "acm", "appconfig", "application-aut
               "emr-containers", "emr-serverless", "es", "events",
               "firehose", "fis", "globalaccelerator", "inspector2", "kinesisanalytics", "kinesisvideo", "lightsail",
               "macie2", "mq",
-              "network-firewall", "oam",
+              "network-firewall", "networkmanager", "oam",
               "observabilityadmin", "organizations", "payment-cryptography", "quicksight", "ram", "rds",
               "redshift", "redshift-data", "redshift-serverless",
               "rekognition", "resource-explorer-2", "route53", "s3tables", "s3vectors", "servicediscovery",

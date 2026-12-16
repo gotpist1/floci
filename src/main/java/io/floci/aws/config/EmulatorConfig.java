@@ -842,6 +842,7 @@ public interface EmulatorConfig extends FlociCoreConfig {
         CurServiceConfig cur();
         BcmDataExportsServiceConfig bcmDataExports();
         OamServiceConfig oam();
+        NetworkManagerServiceConfig networkmanager();
         BcmPricingCalculatorServiceConfig bcmPricingCalculator();
         TimestreamInfluxDbServiceConfig timestreamInfluxdb();
         ConfigServiceConfig configservice();
@@ -3818,6 +3819,11 @@ public interface EmulatorConfig extends FlociCoreConfig {
     }
 
     interface OamServiceConfig {
+        @WithDefault("true")
+        boolean enabled();
+    }
+
+    interface NetworkManagerServiceConfig {
         @WithDefault("true")
         boolean enabled();
     }

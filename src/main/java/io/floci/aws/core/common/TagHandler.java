@@ -53,6 +53,14 @@ public interface TagHandler {
     }
 
     /**
+     * JSON key of the tag payload in the {@code ListTagsForResource} response. Defaults to
+     * {@link #tagsBodyKey()}; NetworkManager reads {@code Tags} but answers {@code TagList}.
+     */
+    default String listTagsResponseKey() {
+        return tagsBodyKey();
+    }
+
+    /**
      * Whether the {@code TagResource} body and {@code ListTagsForResource} response hold a
      * list of {@code {Key, Value}} objects rather than a string-to-string map. Defaults to
      * {@code false} (map). Override to {@code true} for services that use the list shape
