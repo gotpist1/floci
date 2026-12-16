@@ -6,6 +6,7 @@ import io.floci.aws.services.ec2.model.CustomerGateway;
 import io.floci.aws.services.ec2.model.Tag;
 import io.floci.core.storage.StorageBackend;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import tools.jackson.core.type.TypeReference;
 
@@ -19,10 +20,10 @@ import java.util.Optional;
 import static io.floci.aws.services.ec2.Ec2Ids.randomHex;
 
 /**
- * Site-to-Site VPN customer gateways. A record of the customer's device: no VPN connection uses
- * one, so DeleteCustomerGateway never refuses, and a gateway is {@code available} from creation.
- * A deleted gateway stays, in the {@code deleted} state and without its tags, as AWS keeps it: Describe
- * still answers it and a second delete succeeds. Floci keeps it until the emulator is reset.
+ * Site-to-Site VPN customer gateways. A record of the customer's device, {@code available} from
+ * creation. DeleteCustomerGateway refuses a gateway a VPN connection still uses. A deleted gateway stays, in the
+ * {@code deleted} state and without its tags, as AWS keeps it: Describe still answers it and a second delete
+ * succeeds. Floci keeps it until the emulator is reset.
  */
 @ApplicationScoped
 public class Ec2CustomerGatewayService implements Ec2TaggableResourceProvider {
@@ -37,16 +38,25 @@ public class Ec2CustomerGatewayService implements Ec2TaggableResourceProvider {
 
     private final StorageBackend<String, CustomerGateway> gateways;
     private final Ec2Service ec2;
+    // Null on the hand-built constructor, which reads as "nothing uses a customer gateway".
+    private final Instance<Ec2CustomerGatewayUsage> usages;
 
     @Inject
-    public Ec2CustomerGatewayService(StorageFactory storageFactory, Ec2Service ec2) {
+    public Ec2CustomerGatewayService(StorageFactory storageFactory, Ec2Service ec2,
+                                     Instance<Ec2CustomerGatewayUsage> usages) {
         this(storageFactory.create("ec2", "ec2-customer-gateways.json",
-                new TypeReference<Map<String, CustomerGateway>>() {}), ec2);
+                new TypeReference<Map<String, CustomerGateway>>() {}), ec2, usages);
     }
 
     Ec2CustomerGatewayService(StorageBackend<String, CustomerGateway> gateways, Ec2Service ec2) {
+        this(gateways, ec2, null);
+    }
+
+    Ec2CustomerGatewayService(StorageBackend<String, CustomerGateway> gateways, Ec2Service ec2,
+                              Instance<Ec2CustomerGatewayUsage> usages) {
         this.gateways = gateways;
         this.ec2 = ec2;
+        this.usages = usages;
     }
 
     /**
@@ -149,11 +159,18 @@ public class Ec2CustomerGatewayService implements Ec2TaggableResourceProvider {
         return customerGatewayIds.stream().distinct().map(id -> require(region, id)).toList();
     }
 
-    /** Marks the gateway deleted and drops its tags; deleting a deleted gateway again succeeds and changes nothing. */
+    /**
+     * Marks the gateway deleted and drops its tags; deleting a deleted gateway again succeeds and changes nothing. A
+     * gateway a VPN connection still uses is refused with {@code DependencyViolation}.
+     */
     public synchronized void delete(String region, String customerGatewayId) {
         CustomerGateway gateway = require(region, customerGatewayId);
         if (gateway.isDeleted()) {
             return;
+        }
+        if (usages != null && usages.stream().anyMatch(usage -> usage.usesCustomerGateway(region, customerGatewayId))) {
+            throw new AwsException("DependencyViolation", "The customer gateway '" + customerGatewayId
+                    + "' is used by a VPN connection and cannot be deleted.", 400);
         }
         ec2.deleteTags(region, List.of(customerGatewayId), List.of());
         gateways.put(key(region, customerGatewayId), gateway.asDeleted());
