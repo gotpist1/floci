@@ -92,6 +92,7 @@ import io.floci.aws.services.marketplace.MarketplaceDiscoveryController;
 import io.floci.aws.services.marketplace.MarketplaceReportingController;
 import io.floci.aws.services.msk.MskController;
 import io.floci.aws.services.mwaa.MwaaController;
+import io.floci.aws.services.networkmanager.NetworkManagerController;
 import io.floci.aws.services.oam.OamController;
 import io.floci.aws.services.observabilityadmin.ObservabilityAdminController;
 import io.floci.aws.services.opensearch.ElasticsearchController;
@@ -755,6 +756,10 @@ public class ResolvedServiceCatalog implements StorageCatalog {
                         "oam", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
                         protocols(ServiceProtocol.REST_JSON),
                         Set.of(), Set.of("oam"), Set.of(), Set.of(OamController.class)),
+                descriptor("networkmanager", "networkmanager", config.services().networkmanager().enabled(), true,
+                        "networkmanager", config.storage().mode(), 5000L, null, ServiceProtocol.REST_JSON,
+                        protocols(ServiceProtocol.REST_JSON),
+                        Set.of(), Set.of("networkmanager"), Set.of(), Set.of(NetworkManagerController.class)),
                 descriptor("cloudfront", "cloudfront", config.services().cloudfront().enabled(), true,
                         "cloudfront", storageMode(config.storage().services().cloudfront().mode(), config.storage().mode()),
                         5000L, AwsNamespaces.CLOUDFRONT, ServiceProtocol.REST_XML,

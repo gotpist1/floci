@@ -215,6 +215,7 @@ nav:
     - CloudFront Private S3 Origin: services/cloudfront-private-origin.md
     - Route53: services/route53.md
     - Route 53 Resolver: services/route53resolver.md
+    - Network Manager: services/networkmanager.md
     - AWS Cloud Map: services/cloudmap.md
     - AWS IoT Core: services/iot.md
     - AppSync: services/appsync.md

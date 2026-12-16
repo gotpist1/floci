@@ -901,6 +901,7 @@ public interface EmulatorConfig {
         CurServiceConfig cur();
         BcmDataExportsServiceConfig bcmDataExports();
         OamServiceConfig oam();
+        NetworkManagerServiceConfig networkmanager();
         BcmPricingCalculatorServiceConfig bcmPricingCalculator();
         TimestreamInfluxDbServiceConfig timestreamInfluxdb();
         ConfigServiceConfig configservice();
@@ -3873,6 +3874,11 @@ public interface EmulatorConfig {
     }
 
     interface OamServiceConfig {
+        @WithDefault("true")
+        boolean enabled();
+    }
+
+    interface NetworkManagerServiceConfig {
         @WithDefault("true")
         boolean enabled();
     }

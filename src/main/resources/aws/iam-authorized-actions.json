@@ -1624,6 +1624,19 @@
       "ListBrokers",
       "ListConfigurations"
     ],
+    "networkmanager": [
+      "CreateGlobalNetwork",
+      "CreateNetworkScope",
+      "CreateSseConnect",
+      "ListCoreNetworkDryRunRoutes",
+      "ListCoreNetworks",
+      "ListOrganizationServiceAccessStatus",
+      "ListPeerings",
+      "ListSSERegions",
+      "ListSseConnectTransitGatewayAttachments",
+      "ListSseConnects",
+      "StartOrganizationServiceAccessUpdate"
+    ],
     "oam": [
       "CreateSink",
       "ListLinks",

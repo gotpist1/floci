@@ -527,6 +527,8 @@ floci:
       emit-mode: off
     oam:
       enabled: true
+    networkmanager:
+      enabled: true
     cloudtrail:
       enabled: true
       flush-interval-seconds: 3600

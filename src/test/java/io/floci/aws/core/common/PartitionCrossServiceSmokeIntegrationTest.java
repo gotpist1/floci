@@ -8,6 +8,7 @@ import io.floci.aws.testing.PartitionMatrix.PartitionCase;
 import io.floci.aws.testing.RestAssuredJsonUtils;
 import io.quarkus.arc.Arc;
 import io.quarkus.test.junit.QuarkusTest;
+import io.restassured.path.json.JsonPath;
 import io.restassured.path.json.config.JsonPathConfig;
 import io.restassured.response.Response;
 import io.restassured.specification.RequestSpecification;
@@ -52,7 +53,7 @@ class PartitionCrossServiceSmokeIntegrationTest {
             "configservice", "connect", "controlcatalog", "controltower", "datasync", "dlm", "dms", "dsql", "dynamodb", "ec2",
             "ec2instanceconnect", "ecr", "ecs", "efs", "eks", "elasticache", "elasticbeanstalk", "elb", "elbv2", "emr", "emrcontainers", "emrserverless",
             "eventbridge", "eventbridgev2", "firehose", "fis", "glue", "guardduty", "iot", "kinesis", "kinesisanalytics", "kinesisvideo", "lambda",
-            "lambdamicrovms", "lambdaweb", "memorydb", "msk", "mwaa", "networkfirewall", "oam", "opensearch", "organizations",
+            "lambdamicrovms", "lambdaweb", "memorydb", "msk", "mwaa", "networkfirewall", "networkmanager", "oam", "opensearch", "organizations",
             "paymentcryptography", "pipes", "quicksight", "ram", "rds", "redshift", "redshiftserverless",
             "rekognition", "resourceexplorer2", "resourcegroups", "route53resolver",
             "s3tables", "s3vectors", "sagemaker", "scheduler", "secretsmanager", "servicequotas", "ses", "signer", "sns", "sqs",
@@ -970,6 +971,47 @@ class PartitionCrossServiceSmokeIntegrationTest {
             .queryParam("resourceShareArn", arn)
         .when().delete("/deleteresourceshare"));
         PartitionMatrix.assertArnIn(partitionCase, arn);
+    }
+
+    @ParameterizedTest
+    @MethodSource(PartitionMatrix.NON_COMMERCIAL_CASES)
+    void networkManagerVpcAttachmentArns(PartitionCase partitionCase) {
+        String region = offered(partitionCase, "networkmanager");
+        Response vpc = signed(region, "ec2")
+            .formParam("Action", "CreateVpc")
+            .formParam("Version", "2016-11-15")
+            .formParam("CidrBlock", "10.71.0.0/16")
+        .when().post("/").then().statusCode(200).extract().response();
+        String vpcId = vpc.xmlPath().getString("CreateVpcResponse.vpc.vpcId");
+        String account = vpc.xmlPath().getString("CreateVpcResponse.vpc.ownerId");
+        cleanup.register(() -> signed(region, "ec2")
+            .formParam("Action", "DeleteVpc")
+            .formParam("Version", "2016-11-15")
+            .formParam("VpcId", vpcId)
+        .when().post("/"));
+        String subnetId = signed(region, "ec2")
+            .formParam("Action", "CreateSubnet")
+            .formParam("Version", "2016-11-15")
+            .formParam("VpcId", vpcId)
+            .formParam("CidrBlock", "10.71.1.0/24")
+        .when().post("/").then().statusCode(200).extract().xmlPath().getString("CreateSubnetResponse.subnet.subnetId");
+        cleanup.register(() -> signed(region, "ec2")
+            .formParam("Action", "DeleteSubnet")
+            .formParam("Version", "2016-11-15")
+            .formParam("SubnetId", subnetId)
+        .when().post("/"));
+        String partition = AwsRegions.partitionFor(region);
+        JsonPath attachment = signed(region, "networkmanager")
+            .contentType(JSON)
+            .body("{\"CoreNetworkId\":\"core-network-0123456789abcdef0\","
+                    + "\"VpcArn\":\"arn:" + partition + ":ec2:" + region + ":" + account + ":vpc/" + vpcId + "\","
+                    + "\"SubnetArns\":[\"arn:" + partition + ":ec2:" + region + ":" + account + ":subnet/" + subnetId
+                    + "\"]}")
+        .when().post("/vpc-attachments").then().statusCode(200).extract().jsonPath();
+        String attachmentId = attachment.getString("VpcAttachment.Attachment.AttachmentId");
+        cleanup.register(() -> signed(region, "networkmanager")
+        .when().delete("/attachments/" + attachmentId));
+        PartitionMatrix.assertGlobalArnIn(partitionCase, attachment.getString("VpcAttachment.Attachment.CoreNetworkArn"));
     }
 
     @ParameterizedTest
