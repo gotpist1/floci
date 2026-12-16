@@ -219,7 +219,7 @@ class AutoScalingGroupOptionalStructuresIntegrationTest {
 
     @Test
     @Order(7)
-    void aGroupThatSetsNoneOfThemOmitsThemFromDescribeExceptAnEmptyEnabledMetrics() {
+    void aGroupThatSetsNoneOfThemOmitsThemFromDescribeExceptAnEmptyEnabledMetricsAndTheDefaultCapacityReservation() {
         given()
                 .formParam("Action", "CreateAutoScalingGroup")
                 .formParam("AutoScalingGroupName", BARE_GROUP)
@@ -238,7 +238,8 @@ class AutoScalingGroupOptionalStructuresIntegrationTest {
                 .body(not(containsString("<ServiceLinkedRoleARN>")))
                 .body(not(containsString("<InstanceMaintenancePolicy>")))
                 .body(not(containsString("<AvailabilityZoneDistribution>")))
-                .body(not(containsString("<CapacityReservationSpecification>")))
+                .body(containsString("<CapacityReservationSpecification><CapacityReservationPreference>default"
+                        + "</CapacityReservationPreference></CapacityReservationSpecification>"))
                 .body(containsString("<EnabledMetrics></EnabledMetrics>"));
     }
 

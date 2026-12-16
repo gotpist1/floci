@@ -41,7 +41,10 @@ class AutoScalingCapacityTargetQueryIntegrationTest {
             describe(name).body(MEMBER + ".size()", equalTo(update ? 1 : 0));
             if (update) {
                 describe(name).body(MEMBER + ".DesiredCapacity", equalTo("0"))
-                        .body(MEMBER + ".CapacityReservationSpecification.size()", equalTo(0));
+                        .body(MEMBER + ".CapacityReservationSpecification.CapacityReservationPreference",
+                                equalTo("default"))
+                        .body(MEMBER + ".CapacityReservationSpecification.CapacityReservationTarget.size()",
+                                equalTo(0));
             }
         } finally {
             cleanUp(name);

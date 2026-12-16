@@ -726,6 +726,10 @@ public class AutoScalingQueryHandler {
     private static void appendCapacityReservationSpecificationXml(XmlBuilder xml,
                                                                   CapacityReservationSpecification specification) {
         if (specification == null) {
+            // AWS reports the default preference for a group that set none
+            xml.start("CapacityReservationSpecification")
+                    .elem("CapacityReservationPreference", "default")
+                    .end("CapacityReservationSpecification");
             return;
         }
         xml.start("CapacityReservationSpecification");
