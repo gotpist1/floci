@@ -1737,8 +1737,16 @@ public class Ec2QueryHandler {
                     .start("details").start("item")
                     .elem("name", "reachability").elem("status", "passed")
                     .end("item").end("details")
-                    .end("instanceStatus")
-                    .end("item");
+                    .end("instanceStatus");
+            if ("ebs".equals(inst.getRootDeviceType())) {
+                xml.start("attachedEbsStatus")
+                        .elem("status", "ok")
+                        .start("details").start("item")
+                        .elem("name", "reachability").elem("status", "passed")
+                        .end("item").end("details")
+                        .end("attachedEbsStatus");
+            }
+            xml.end("item");
         }
         xml.end("instanceStatusSet").end("DescribeInstanceStatusResponse");
         return xmlResponse(xml.build());

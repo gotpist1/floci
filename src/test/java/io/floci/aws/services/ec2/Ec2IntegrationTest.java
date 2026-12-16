@@ -3922,7 +3922,12 @@ class Ec2IntegrationTest {
         .then()
             .statusCode(200)
             .body("DescribeInstanceStatusResponse.instanceStatusSet.item.instanceId", equalTo(instanceId))
-            .body("DescribeInstanceStatusResponse.instanceStatusSet.item.instanceState.name", equalTo("running"));
+            .body("DescribeInstanceStatusResponse.instanceStatusSet.item.instanceState.name", equalTo("running"))
+            .body("DescribeInstanceStatusResponse.instanceStatusSet.item.systemStatus.status", equalTo("ok"))
+            .body("DescribeInstanceStatusResponse.instanceStatusSet.item.instanceStatus.status", equalTo("ok"))
+            .body("DescribeInstanceStatusResponse.instanceStatusSet.item.attachedEbsStatus.status", equalTo("ok"))
+            .body("DescribeInstanceStatusResponse.instanceStatusSet.item.attachedEbsStatus.details.item.name",
+                    equalTo("reachability"));
     }
 
     @Test
