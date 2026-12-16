@@ -120,6 +120,40 @@ class EcrRegistryDataPlaneTest {
     }
 
     @Test
+    void aRequestToAnAccountsAwsRegistryHostIsServedFromThatAccountsRepository() {
+        EcrRegistryDataPlane.RegistryRequest request = EcrRegistryDataPlane.requestFor(
+                "000000000000.dkr.ecr.us-west-2.amazonaws.com",
+                "/v2/ghcr/org/charts/base/manifests/1.32.0", null, "path", true).orElseThrow();
+
+        assertEquals("000000000000", request.accountId());
+        assertEquals("us-west-2", request.region());
+        assertEquals("ghcr/org/charts/base", request.repositoryName());
+        assertEquals("000000000000/us-west-2/ghcr/org/charts/base", request.storageRepositoryName());
+        assertEquals("1.32.0", request.tag());
+        assertEquals("/v2/000000000000/us-west-2/ghcr/org/charts/base/manifests/1.32.0", request.backendUri());
+
+        EcrRegistryDataPlane.RegistryRequest china = EcrRegistryDataPlane.requestFor(
+                "111122223333.dkr.ecr.cn-north-1.amazonaws.com.cn:443",
+                "/v2/app/tags/list", null, "hostname", true).orElseThrow();
+
+        assertEquals("111122223333", china.accountId());
+        assertEquals("cn-north-1", china.region());
+        assertEquals("/v2/111122223333/cn-north-1/app/tags/list", china.backendUri());
+    }
+
+    @Test
+    void anAwsRegistryHostOfAnotherPartitionThanItsRegionIsNotServed() {
+        assertTrue(EcrRegistryDataPlane.requestFor("000000000000.dkr.ecr.us-west-2.amazonaws.com.cn",
+                "/v2/app/manifests/v1", null, "hostname", true).isEmpty());
+    }
+
+    @Test
+    void aRequestToAnAwsRegistryHostIsLeftAloneWhileAwsEndpointsAreNotSpoofed() {
+        assertTrue(EcrRegistryDataPlane.requestFor("000000000000.dkr.ecr.us-west-2.amazonaws.com",
+                "/v2/app/manifests/v1", null, "path", false).isEmpty());
+    }
+
+    @Test
     void aMirrorRequestForAnAccountsAwsRegistryHostIsServedFromThatAccountsRepository() {
         EcrRegistryDataPlane.RegistryRequest request = EcrRegistryDataPlane.requestFor("172.17.0.1:4566",
                 "/v2/team/app/manifests/v1", "ns=111122223333.dkr.ecr.eu-west-1.amazonaws.com", "hostname").orElseThrow();

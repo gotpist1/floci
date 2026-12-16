@@ -88,7 +88,7 @@ public class EcrRegistryDataPlane {
     private void handle(RoutingContext context) {
         Optional<RegistryRequest> request = requestFor(
                 RequestHost.of(context.request()), context.request().path(), context.request().query(),
-                config.services().ecr().uriStyle());
+                config.services().ecr().uriStyle(), config.dns().spoofAwsEndpoints());
         if (request.isEmpty() || !config.services().ecr().enabled()) {
             context.next();
             return;
@@ -691,11 +691,20 @@ public class EcrRegistryDataPlane {
     }
 
     static Optional<RegistryRequest> requestFor(String host, String path, String query, String uriStyle) {
+        return requestFor(host, path, query, uriStyle, false);
+    }
+
+    /**
+     * @param awsHosts whether a request to an account's AWS registry host is served (DNS spoofing of AWS endpoints
+     *     sends such requests here); otherwise only a mirror request naming that host in {@code ns} is
+     */
+    static Optional<RegistryRequest> requestFor(String host, String path, String query, String uriStyle,
+                                                boolean awsHosts) {
         String registryPath = "/v2".equals(path) ? "/v2/" : path;
         if (!registryPath.startsWith("/v2/")) {
             return Optional.empty();
         }
-        Matcher hostMatch = registryHost(host, query);
+        Matcher hostMatch = registryHost(host, query, awsHosts);
         if (hostMatch != null) {
             String repository = "/v2/".equals(registryPath) ? "" : repositoryName(registryPath.substring("/v2/".length()));
             String storageRepositoryName = hostMatch.group(1) + "/" + hostMatch.group(2) + "/" + repository;
@@ -732,14 +741,18 @@ public class EcrRegistryDataPlane {
     }
 
     /**
-     * The registry a request is for: its host when that is a Floci repository host, else the registry a mirror request
-     * names in {@code ns}, a Floci repository host or an account's AWS registry host in that region's partition. A request
-     * with an AWS registry host in its {@code Host} header is not routed here.
+     * The registry a request is for: its host when that is a Floci repository host or an account's AWS registry host in
+     * that region's partition when {@code awsHosts} says a client reaches Floci by that name (the DNS spoofing of
+     * {@code floci.dns.spoof-aws-endpoints}), else the registry a mirror request names in {@code ns}, one of the two.
      */
-    private static Matcher registryHost(String host, String query) {
+    private static Matcher registryHost(String host, String query, boolean awsHosts) {
         Matcher byHost = ECR_HOST.matcher(host == null ? "" : host);
         if (byHost.matches()) {
             return byHost;
+        }
+        Matcher byAwsHost = AWS_ECR_HOST.matcher(host == null ? "" : host);
+        if (awsHosts && byAwsHost.matches() && AwsRegions.dnsSuffixFor(byAwsHost.group(2)).equals(byAwsHost.group(3))) {
+            return byAwsHost;
         }
         String namespace = queryParameter(query, "ns");
         Matcher byNamespace = ECR_HOST.matcher(namespace);
