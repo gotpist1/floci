@@ -68,7 +68,10 @@ class Ec2Tests {
     @Order(0)
     @DisplayName("DescribeVpnGateways - empty when none exist")
     void describeVpnGatewaysEmpty() {
-        assertThat(ec2.describeVpnGateways().vpnGateways()).isEmpty();
+        // A gateway another test deleted stays listed, as deleted, for a while; none is available.
+        assertThat(ec2.describeVpnGateways(DescribeVpnGatewaysRequest.builder()
+                .filters(Filter.builder().name("state").values("available").build())
+                .build()).vpnGateways()).isEmpty();
         assertThat(ec2.describeVpnGateways(DescribeVpnGatewaysRequest.builder()
                 .filters(Filter.builder()
                         .name("attachment.vpc-id")
