@@ -169,6 +169,7 @@ quarkus:
       - --initialize-at-run-time=com.github.dockerjava.transport.NamedPipeSocket$Kernel32
       - --initialize-at-run-time=io.floci.aws.services.acm.AcmService
       - --initialize-at-run-time=io.floci.aws.services.acm.CertificateGenerator
+      - --initialize-at-run-time=io.floci.aws.services.networkmanager.NetworkManagerService
       - --initialize-at-run-time=io.floci.aws.core.common.tls.TlsCertificateGenerator
       - --initialize-at-run-time=io.floci.aws.config.TlsConfigSource
       - --initialize-at-run-time=io.floci.aws.services.cognito.CognitoSrpHelper
@@ -1260,6 +1261,8 @@ floci:
       enabled: true
       emit-mode: synchronous
     oam:
+      enabled: true
+    networkmanager:
       enabled: true
     cloudtrail:
       enabled: true

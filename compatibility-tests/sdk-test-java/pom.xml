@@ -614,6 +614,11 @@
             <groupId>software.amazon.awssdk</groupId>
             <artifactId>resourceexplorer2</artifactId>
         </dependency>
+        <!-- Network Manager client -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>networkmanager</artifactId>
+        </dependency>
         <!-- CloudWatch OAM client -->
         <dependency>
             <groupId>software.amazon.awssdk</groupId>
