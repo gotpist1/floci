@@ -1643,6 +1643,17 @@ public interface EmulatorConfig {
 
         @WithDefault("5")
         int maxParameterHistory();
+
+        /**
+         * List every running EC2 instance that has an instance profile as an SSM managed instance
+         * (ping status {@code Online}) in DescribeInstanceInformation, as if the SSM agent that AWS
+         * images ship were running in it and registered. Floci's instance containers run no agent.
+         * Off by default: an agent that registers itself with UpdateInstanceInformation is listed
+         * either way.
+         * Env: FLOCI_SERVICES_SSM_EMULATE_AGENT_FOR_EC2_INSTANCES
+         */
+        @WithDefault("false")
+        boolean emulateAgentForEc2Instances();
     }
 
     interface SqsServiceConfig {

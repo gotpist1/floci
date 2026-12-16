@@ -272,6 +272,7 @@ See [Initialization Hooks](./initialization-hooks.md) for lifecycle phases and s
 |---|---|---|
 | `FLOCI_SERVICES_SSM_ENABLED` | `true` | Enable the SSM service |
 | `FLOCI_SERVICES_SSM_MAX_PARAMETER_HISTORY` | `5` | Maximum number of historical versions kept per parameter |
+| `FLOCI_SERVICES_SSM_EMULATE_AGENT_FOR_EC2_INSTANCES` | `false` | List every running EC2 instance with an instance profile as an `Online` managed instance in `DescribeInstanceInformation`, as if the SSM agent were running in it |
 
 ### SQS
 

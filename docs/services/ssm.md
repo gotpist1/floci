@@ -302,6 +302,7 @@ coercion/upper-bound handling are not a complete document-schema implementation.
 |---|---|---|
 | `FLOCI_SERVICES_SSM_ENABLED` | `true` | Enable SSM and its `ec2messages` and `ssmmessages` routes |
 | `FLOCI_SERVICES_SSM_MAX_PARAMETER_HISTORY` | `5` | Number of parameter versions retained per parameter |
+| `FLOCI_SERVICES_SSM_EMULATE_AGENT_FOR_EC2_INSTANCES` | `false` | List every running EC2 instance with an instance profile as an `Online` managed instance in `DescribeInstanceInformation` (`ResourceType` `EC2Instance`), as the SSM agent of an AWS image would register it. Floci's instance containers run no agent, so without this only an agent that calls `UpdateInstanceInformation` is listed. Only the instance profile is checked, not that its role grants SSM access, and the platform is always `Linux`. `AWS-RunShellScript` already reaches a running Floci instance directly, listed or not; sessions need a real agent |
 | `FLOCI_STORAGE_SERVICES_SSM_MODE` | *(global default)* | Storage mode override for SSM (`memory`, `persistent`, `hybrid`, `wal`) |
 | `FLOCI_STORAGE_SERVICES_SSM_FLUSH_INTERVAL_MS` | `5000` | Flush interval for `hybrid`/`wal` storage modes (milliseconds) |
 

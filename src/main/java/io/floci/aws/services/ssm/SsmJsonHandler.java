@@ -1,6 +1,7 @@
 package io.floci.aws.services.ssm;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.floci.aws.config.EmulatorConfig;
 import io.floci.aws.core.common.AwsErrorResponse;
 import io.floci.aws.core.common.AwsException;
 import io.floci.aws.core.common.EpochSeconds;
@@ -11,6 +12,9 @@ import io.floci.aws.core.common.Pagination;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.common.RequestContext;
 import io.floci.aws.core.common.SmithyValidationErrors;
+import io.floci.aws.services.ec2.Ec2Service;
+import io.floci.aws.services.ec2.model.Instance;
+import io.floci.aws.services.ec2.model.Reservation;
 import io.floci.aws.services.iam.CallerIdentityArn;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.ssm.model.Command;
@@ -36,6 +40,7 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.math.BigDecimal;
 import java.net.URI;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -48,6 +53,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static io.floci.aws.services.ssm.SsmJsonDeserialization.serializationException;
 
@@ -63,12 +69,16 @@ public class SsmJsonHandler {
     private final RegionResolver regionResolver;
     private final RequestContext requestContext;
     private final SsmSecureStringReads secureStrings;
+    private final Ec2Service ec2Service;
+    private final EmulatorConfig config;
 
     @Inject
     public SsmJsonHandler(SsmService ssmService, SsmCommandService commandService, ObjectMapper objectMapper,
                           IamEnforcementFilter iamEnforcementFilter, SsmSessionJsonHandler sessionHandler,
                           IamService iamService, RegionResolver regionResolver, RequestContext requestContext,
-                          SsmSecureStringReads secureStrings) {
+                          SsmSecureStringReads secureStrings, Ec2Service ec2Service, EmulatorConfig config) {
+        this.ec2Service = ec2Service;
+        this.config = config;
         this.ssmService = ssmService;
         this.commandService = commandService;
         this.sessionHandler = sessionHandler;
@@ -1636,12 +1646,44 @@ public class SsmJsonHandler {
     private static final int DESCRIBE_INSTANCE_INFORMATION_MAX_RESULTS = 50;
     private static final String DESCRIBE_INSTANCE_INFORMATION_TOKEN = "DescribeInstanceInformation:";
 
+    /**
+     * The instances whose agent registered and, with {@code emulate-agent-for-ec2-instances} on, each running EC2
+     * instance with an instance profile that no agent registered, as the agent of an AWS image would have.
+     */
+    private List<InstanceInformation> managedInstances(String region) {
+        List<InstanceInformation> registered = commandService.describeInstanceInformation(region);
+        if (!config.services().ssm().emulateAgentForEc2Instances()) {
+            return registered;
+        }
+        Set<String> known = registered.stream().map(InstanceInformation::getInstanceId).collect(Collectors.toSet());
+        List<InstanceInformation> all = new ArrayList<>(registered);
+        Map<String, List<String>> running = Map.of("instance-state-name", List.of("running"));
+        for (Reservation reservation : ec2Service.describeInstances(region, List.of(), running)) {
+            for (Instance instance : reservation.getInstances()) {
+                if (instance.getState() != null && "running".equals(instance.getState().getName())
+                        && instance.getIamInstanceProfileArn() != null && known.add(instance.getInstanceId())) {
+                    InstanceInformation info = new InstanceInformation();
+                    info.setInstanceId(instance.getInstanceId());
+                    info.setPlatformType("Linux");
+                    info.setIpAddress(instance.getPrivateIpAddress());
+                    info.setComputerName(instance.getPrivateDnsName() != null ? instance.getPrivateDnsName()
+                            : instance.getInstanceId());
+                    info.setLastPingDateTime(Instant.now());
+                    info.setRegistrationDate(instance.getLaunchTime());
+                    info.setRegion(region);
+                    all.add(info);
+                }
+            }
+        }
+        return all;
+    }
+
     private Response handleDescribeInstanceInformation(JsonNode request, String region) {
         PageRequest pageRequest = pageRequest(request, DESCRIBE_INSTANCE_INFORMATION_MIN_RESULTS,
                 DESCRIBE_INSTANCE_INFORMATION_MAX_RESULTS);
         InstanceFilters filters = instanceInformationFilters(request);
         List<InstanceInformation> instances = new ArrayList<>();
-        for (InstanceInformation info : commandService.describeInstanceInformation(region)) {
+        for (InstanceInformation info : managedInstances(region)) {
             if (!filters.matchesNothing() && matchesInstanceFilters(info, filters.values())) {
                 instances.add(info);
             }

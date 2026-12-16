@@ -143,6 +143,7 @@ floci:
     ssm:
       enabled: true
       max-parameter-history: 5
+      emulate-agent-for-ec2-instances: false   # FLOCI_SERVICES_SSM_EMULATE_AGENT_FOR_EC2_INSTANCES - list running EC2 instances with an instance profile as Online managed instances
     sqs:
       enabled: true
       default-visibility-timeout: 30

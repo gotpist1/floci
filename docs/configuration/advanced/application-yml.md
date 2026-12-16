@@ -150,6 +150,7 @@ floci:
     ssm:
       enabled: true
       max-parameter-history: 5               # Max versions kept per parameter
+      emulate-agent-for-ec2-instances: false # List running EC2 instances with an instance profile as Online managed instances
 
     sqs:
       enabled: true
