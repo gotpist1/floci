@@ -22,6 +22,8 @@ import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.VpcDependencyProvider;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.model.Subnet;
+import io.floci.aws.services.ecr.EcrService;
+import io.floci.aws.services.ecr.registry.EcrRegistryManager;
 import io.floci.aws.services.iam.AccessDeniedMessages.PolicyType;
 import io.floci.aws.services.lambda.durable.DurableExecutionService;
 import io.floci.aws.services.lambda.durable.DurableWire;
@@ -230,6 +232,8 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
     private final Map<String, Integer> runningReactiveSyncs = new ConcurrentHashMap<>();
     private final Map<String, String> failedReactiveSyncs = new ConcurrentHashMap<>();
     private final Ec2Service ec2Service;
+    /** Null in the constructors tests use, where no image is resolved. */
+    private final EcrService ecrService;
     /** Null in the constructors tests use, exactly as the other optional collaborators above are. */
     private final CustomResourceLiveness customResourceLiveness;
     private final DurableExecutionService durableExecutionService;
@@ -287,6 +291,20 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
                   RegionResolver regionResolver,
                   StorageFactory storageFactory,
                   Ec2Service ec2Service) {
+        this(functionStore, warmPool, codeStore, zipExtractor, config, regionResolver, storageFactory, ec2Service, null);
+    }
+
+    /** Package-private constructor for tests that resolve the image a function's code is in ECR. */
+    LambdaService(LambdaFunctionStore functionStore,
+                  WarmPool warmPool,
+                  CodeStore codeStore,
+                  ZipExtractor zipExtractor,
+                  EmulatorConfig config,
+                  RegionResolver regionResolver,
+                  StorageFactory storageFactory,
+                  Ec2Service ec2Service,
+                  EcrService ecrService) {
+        this.ecrService = ecrService;
         this.functionStore = functionStore;
         this.executorService = null;
         this.concurrencyLimiter = new LambdaConcurrencyLimiter();
@@ -338,7 +356,36 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
         this(functionStore, executorService, concurrencyLimiter, warmPool, codeStore, zipExtractor, config,
                 regionResolver, esmStore, aliasStore, targetResolver, s3Service, sqsService, poller,
                 kinesisPoller, dynamodbStreamsPoller, storageFactory, layerService, ec2Service,
-                customResourceLiveness, durableExecutionService, objectMapper, null);
+                customResourceLiveness, durableExecutionService, objectMapper, null, null);
+    }
+
+    public LambdaService(LambdaFunctionStore functionStore,
+                         LambdaExecutorService executorService,
+                         LambdaConcurrencyLimiter concurrencyLimiter,
+                         WarmPool warmPool,
+                         CodeStore codeStore,
+                         ZipExtractor zipExtractor,
+                         EmulatorConfig config,
+                         RegionResolver regionResolver,
+                         EsmStore esmStore,
+                         LambdaAliasStore aliasStore,
+                         LambdaTargetResolver targetResolver,
+                         S3Service s3Service,
+                         SqsService sqsService,
+                         SqsEventSourcePoller poller,
+                         KinesisEventSourcePoller kinesisPoller,
+                         DynamoDbStreamsEventSourcePoller dynamodbStreamsPoller,
+                         StorageFactory storageFactory,
+                         LambdaLayerService layerService,
+                         Ec2Service ec2Service,
+                         CustomResourceLiveness customResourceLiveness,
+                         DurableExecutionService durableExecutionService,
+                         ObjectMapper objectMapper,
+                         LambdaCodeSigningConfigService codeSigningConfigService) {
+        this(functionStore, executorService, concurrencyLimiter, warmPool, codeStore, zipExtractor, config,
+                regionResolver, esmStore, aliasStore, targetResolver, s3Service, sqsService, poller,
+                kinesisPoller, dynamodbStreamsPoller, storageFactory, layerService, ec2Service,
+                customResourceLiveness, durableExecutionService, objectMapper, codeSigningConfigService, null);
     }
 
     @Inject
@@ -364,7 +411,9 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
                          CustomResourceLiveness customResourceLiveness,
                          DurableExecutionService durableExecutionService,
                          ObjectMapper objectMapper,
-                         LambdaCodeSigningConfigService codeSigningConfigService) {
+                         LambdaCodeSigningConfigService codeSigningConfigService,
+                         EcrService ecrService) {
+        this.ecrService = ecrService;
         this.customResourceLiveness = customResourceLiveness;
         this.durableExecutionService = durableExecutionService;
         this.functionStore = functionStore;
@@ -698,6 +747,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             String imageUri = (String) code.get("ImageUri");
             if (imageUri != null) {
                 fn.setImageUri(imageUri);
+                fn.setResolvedImageUri(resolveImageUri(imageUri));
             }
             String zipFileBase64 = (String) code.get("ZipFile");
             if (zipFileBase64 != null) {
@@ -1007,7 +1057,9 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             fn.setS3Key(null);
         }
         if (imageUri != null) {
+            String resolvedImageUri = resolveImageUri(imageUri);
             fn.setImageUri(imageUri);
+            fn.setResolvedImageUri(resolvedImageUri);
         }
         if (s3Bucket != null && s3Key != null) {
             if ("hot-reload".equals(s3Bucket)) {
@@ -2819,6 +2871,7 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             snapshot.setS3Key(fn.getS3Key());
             snapshot.setHotReloadHostPath(fn.getHotReloadHostPath());
             snapshot.setImageUri(fn.getImageUri());
+            snapshot.setResolvedImageUri(fn.getResolvedImageUri());
             snapshot.setImageConfigCommand(fn.getImageConfigCommand());
             snapshot.setImageConfigEntryPoint(fn.getImageConfigEntryPoint());
             snapshot.setImageConfigWorkingDirectory(fn.getImageConfigWorkingDirectory());
@@ -2925,6 +2978,40 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             throw new AwsException("InvalidParameterValueException",
                     "EFS file system access requires VpcConfig with subnets and security groups", 400);
         }
+    }
+
+    // ─── Image resolution ────────────────────────────────────────────────────────
+
+    /**
+     * The image a function's code is, as Lambda reports it once the code is set: the repository of {@code imageUri} at
+     * the digest its tag has then, which a later push to the tag does not move in what GetFunction reports. Null for an
+     * image outside ECR, one of another account's repository, which Floci does not check the function may pull, and
+     * one Floci's ECR does not hold yet, or cannot read because its registry is not running, so GetFunction reports the
+     * URI as asked. It never starts the registry.
+     */
+    private String resolveImageUri(String imageUri) {
+        Optional<EcrRegistryManager.EcrImage> image = EcrRegistryManager.ecrImage(imageUri);
+        if (ecrService == null || image.isEmpty() || !regionResolver.getAccountId().equals(image.get().registryId())) {
+            return null;
+        }
+        String digest = image.get().digest();
+        if (digest == null) {
+            try {
+                digest = ecrService.imageDigestIfRegistryRunning(image.get().repository(), image.get().tag(),
+                        image.get().registryId(), image.get().region()).orElse(null);
+            } catch (RuntimeException e) {
+                // The function is accepted whatever ECR answers, as it was before the image was resolved at all.
+                LOG.debugv("The image {0} could not be resolved in Floci''s ECR: {1}", imageUri, e.getMessage());
+            }
+        }
+        if (digest == null) {
+            return null;
+        }
+        int at = imageUri.indexOf('@');
+        String named = at >= 0 ? imageUri.substring(0, at) : imageUri;
+        int colon = named.lastIndexOf(':');
+        String repository = colon > named.lastIndexOf('/') ? named.substring(0, colon) : named;
+        return repository + "@" + digest;
     }
 
     // ─── VPC dependencies ────────────────────────────────────────────────────────

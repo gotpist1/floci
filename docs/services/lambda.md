@@ -1522,6 +1522,8 @@ When unset (default), Floci injects execution-role credentials for a known role.
 
 A container image function whose `ImageUri` names an image already present on the Docker daemon runs that image directly. This includes AWS-shaped `<account>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>` URIs, which are otherwise rewritten to [Floci's emulated ECR registry](ecr.md) at pull time: build the image under the exact URI the function declares (`docker build -t <ImageUri> .`) and no push is needed. With `FLOCI_DOCKER_IMAGE_REGISTRY_BASE` set, tag it as `<base>/<ImageUri>` instead, since that is the reference Floci launches. Set `FLOCI_SERVICES_ECR_PREFER_LOCAL_IMAGES=false` to always resolve AWS-shaped URIs through the emulated registry.
 
+`GetFunction` reports `Code.ImageUri` as given. `Code.ResolvedImageUri` is `<repository>@<digest>` when the image is one of the caller's own in Floci's emulated ECR and its backing registry is already running when the code is set (`CreateFunction`, `UpdateFunctionCode`): the digest the tag had then, kept for published versions. Creating a function never starts the registry. An image outside ECR, another account's, or one Floci does not hold is reported as given.
+
 ### Private registry authentication
 
 Container image functions (`"PackageType": "Image"`) that pull from private registries need Docker credentials. See [Docker Configuration → Private Registry Authentication](../configuration/docker.md#private-registry-authentication) for the full guide.

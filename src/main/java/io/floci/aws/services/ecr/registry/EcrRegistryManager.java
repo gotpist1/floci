@@ -438,6 +438,11 @@ public class EcrRegistryManager implements ShutdownHook {
         return reconciled;
     }
 
+    /** Whether the backing registry container is up now, which asking never changes. */
+    public boolean isRunning() {
+        return started && ready;
+    }
+
     /**
      * Attempts {@link #ensureStarted()} and reports whether the backing registry is
      * usable, instead of propagating the failure. Callers that only need repository

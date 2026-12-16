@@ -2461,6 +2461,24 @@ public class EcrService implements ResourceProvider, Resettable {
      * registry container. Surfaces ECR's modelled {@code ServerException} instead of
      * letting the Docker client's {@code SocketException} escape as an InternalFailure.
      */
+    /**
+     * The digest of the image {@code tag} names in a repository, empty when the repository, the image or the backing
+     * registry is not there. Unlike {@link #describeImages} it never starts the registry: a caller that only wants to
+     * know an image's digest if Floci already holds one does not pull and start a registry container for it.
+     */
+    public Optional<String> imageDigestIfRegistryRunning(String repositoryName, String tag, String registryId,
+                                                         String region) {
+        if (!registryManager.isRunning()) {
+            return Optional.empty();
+        }
+        try {
+            return describeImages(repositoryName, List.of(new ImageIdentifier(tag, null)), registryId, region)
+                    .imageDetails().stream().map(ImageDetail::getImageDigest).findFirst();
+        } catch (AwsException e) {
+            return Optional.empty();
+        }
+    }
+
     private void requireRegistry() {
         if (!registryManager.tryEnsureStarted()) {
             throw new AwsException("ServerException",
