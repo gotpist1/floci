@@ -327,6 +327,11 @@ services:
       - TagResourceByBody
       - TagResourcePut
       - UntagResourceByQuery
+  - service: networkmanager
+    doc: docs/services/networkmanager.md
+    sources:
+      - { path: services/networkmanager/NetworkManagerController.java, mode: rest }
+      - { path: services/networkmanager/NetworkManagerService.java, mode: tag_handler }
   - service: kinesis
     doc: docs/services/kinesis.md
     sources:

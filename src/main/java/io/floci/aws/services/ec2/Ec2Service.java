@@ -15549,6 +15549,14 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         }
     }
 
+    /** A CoreNetworkArn is a core network's ARN; Floci cannot look the network up, so only its shape is checked. */
+    private static void requireCoreNetworkArnForm(String coreNetworkArn) {
+        if (coreNetworkArn != null && !AwsArnUtils.isArnFor(coreNetworkArn, "networkmanager", "core-network")) {
+            throw new AwsException("InvalidParameterValue",
+                    "Value (" + XmlBuilder.cleaned(coreNetworkArn) + ") for parameter coreNetworkArn is invalid.", 400);
+        }
+    }
+
     /** A blank TransitGatewayId, the request's only target, is refused as malformed (measured as above). */
     private static void requireTransitGatewayIdForm(String transitGatewayId) {
         if (transitGatewayId != null && transitGatewayId.isBlank()) {
@@ -15619,11 +15627,28 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                             String egressOnlyInternetGatewayId, String vpcPeeringConnectionId,
                             String instanceId, String networkInterfaceId, String transitGatewayId,
                             List<String> unmodeledTargets) {
+        createRoute(region, routeTableId, destinationCidrBlock, destinationIpv6CidrBlock, destinationPrefixListId,
+                gatewayId, natGatewayId, egressOnlyInternetGatewayId, vpcPeeringConnectionId, instanceId,
+                networkInterfaceId, transitGatewayId, null, unmodeledTargets);
+    }
+
+    /**
+     * As above; with {@code coreNetworkArn}, a Cloud WAN core network ARN as the route's target. The core network
+     * lives in the account that owns it, so it is stored as given and never looked up.
+     */
+    public void createRoute(String region, String routeTableId, String destinationCidrBlock,
+                            String destinationIpv6CidrBlock, String destinationPrefixListId,
+                            String gatewayId, String natGatewayId,
+                            String egressOnlyInternetGatewayId, String vpcPeeringConnectionId,
+                            String instanceId, String networkInterfaceId, String transitGatewayId,
+                            String coreNetworkArn, List<String> unmodeledTargets) {
         requireExactlyOneDestination("CreateRoute", destinationCidrBlock, destinationIpv6CidrBlock,
                 destinationPrefixListId);
-        requireOneTarget(unmodeledTargets.size(), gatewayId, natGatewayId, egressOnlyInternetGatewayId, vpcPeeringConnectionId, instanceId,
-                networkInterfaceId, transitGatewayId);
+        requireOneTarget(unmodeledTargets.size() + (coreNetworkArn != null ? 1 : 0), gatewayId, natGatewayId,
+                egressOnlyInternetGatewayId, vpcPeeringConnectionId, instanceId, networkInterfaceId,
+                transitGatewayId);
         requireTransitGatewayIdForm(transitGatewayId);
+        requireCoreNetworkArnForm(coreNetworkArn);
         final String canonicalDestinationCidrBlock = canonicalizeIpv4Cidr(destinationCidrBlock);
         ensureDefaultResources(region);
         synchronized (lockFor(key(region, routeTableId))) {
@@ -15653,6 +15678,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             route.setInstanceOwnerId(effectiveInstanceOwnerId);
             route.setNetworkInterfaceId(networkInterfaceId);
             route.setTransitGatewayId(transitGatewayId);
+            route.setCoreNetworkArn(coreNetworkArn);
             next.add(route);
             current.setRoutes(next);
             routeTables.put(key(region, routeTableId), current);
@@ -15707,14 +15733,26 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                              String gatewayId, String natGatewayId, String vpcPeeringConnectionId,
                              String instanceId, String networkInterfaceId, String transitGatewayId,
                              List<String> unmodeledTargets, boolean localTarget, boolean dryRun) {
+        replaceRoute(region, routeTableId, destinationCidrBlock, destinationIpv6CidrBlock, destinationPrefixListId,
+                gatewayId, natGatewayId, vpcPeeringConnectionId, instanceId, networkInterfaceId, transitGatewayId,
+                null, unmodeledTargets, localTarget, dryRun);
+    }
+
+    /** As above; with {@code coreNetworkArn}, a Cloud WAN core network ARN, stored as given as CreateRoute does. */
+    public void replaceRoute(String region, String routeTableId, String destinationCidrBlock,
+                             String destinationIpv6CidrBlock, String destinationPrefixListId,
+                             String gatewayId, String natGatewayId, String vpcPeeringConnectionId,
+                             String instanceId, String networkInterfaceId, String transitGatewayId,
+                             String coreNetworkArn, List<String> unmodeledTargets, boolean localTarget,
+                             boolean dryRun) {
         requireExactlyOneDestination("ReplaceRoute", destinationCidrBlock, destinationIpv6CidrBlock,
                 destinationPrefixListId);
         // AWS takes exactly one target. Rejecting both-or-neither also keeps the targets this
         // emulator cannot model (VPC endpoint, ...) from silently clearing
         // the route and reporting success.
         int targets = unmodeledTargets.size() + (localTarget ? 1 : 0) + replaceRouteTargets(
-                localTarget || !unmodeledTargets.isEmpty(), gatewayId, natGatewayId, vpcPeeringConnectionId, instanceId,
-                networkInterfaceId, transitGatewayId);
+                localTarget || !unmodeledTargets.isEmpty() || coreNetworkArn != null, gatewayId, natGatewayId,
+                vpcPeeringConnectionId, instanceId, networkInterfaceId, transitGatewayId) + (coreNetworkArn != null ? 1 : 0);
         // A dry run is answered before the targets are counted, as AWS answers it (measured in us-east-1).
         if (targets != 1 && !dryRun) {
             throw replaceRouteTargetCount(targets);
@@ -15759,6 +15797,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 throw dryRunOperation();
             }
             requireTransitGatewayIdForm(transitGatewayId);
+            requireCoreNetworkArnForm(coreNetworkArn);
             requireAttachedTransitGateway(region, current, transitGatewayId);
 
             // The target the request does not name is cleared rather than carried over from the
@@ -15772,6 +15811,7 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
             replacement.setInstanceOwnerId(effectiveInstanceOwnerId);
             replacement.setNetworkInterfaceId(hasNetworkInterface ? networkInterfaceId : null);
             replacement.setTransitGatewayId(hasTransitGateway ? transitGatewayId : null);
+            replacement.setCoreNetworkArn(coreNetworkArn);
             next.set(next.indexOf(existing), replacement);
             current.setRoutes(next);
             routeTables.put(key(region, routeTableId), current);

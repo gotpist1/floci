@@ -19,6 +19,7 @@ public class Route {
     private String egressOnlyInternetGatewayId;
     private String vpcPeeringConnectionId;
     private String transitGatewayId;
+    private String coreNetworkArn;
     private String state = "active";
     private String origin;
 
@@ -43,6 +44,7 @@ public class Route {
         copy.egressOnlyInternetGatewayId = egressOnlyInternetGatewayId;
         copy.vpcPeeringConnectionId = vpcPeeringConnectionId;
         copy.transitGatewayId = transitGatewayId;
+        copy.coreNetworkArn = coreNetworkArn;
         copy.origin = origin;
         copy.state = newState;
         return copy;
@@ -103,6 +105,9 @@ public class Route {
 
     public String getTransitGatewayId() { return transitGatewayId; }
     public void setTransitGatewayId(String transitGatewayId) { this.transitGatewayId = transitGatewayId; }
+
+    public String getCoreNetworkArn() { return coreNetworkArn; }
+    public void setCoreNetworkArn(String coreNetworkArn) { this.coreNetworkArn = coreNetworkArn; }
 
     public String getState() { return state; }
     public void setState(String state) { this.state = state; }

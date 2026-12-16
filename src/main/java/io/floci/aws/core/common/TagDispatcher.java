@@ -114,7 +114,7 @@ public class TagDispatcher {
 
     private ObjectNode buildListResponse(TagHandler handler, Map<String, String> tags) {
         ObjectNode root = objectMapper.createObjectNode();
-        String key = handler.tagsBodyKey();
+        String key = handler.listTagsResponseKey();
         if (handler.tagsBodyIsList()) {
             ArrayNode arr = root.putArray(key);
             tags.forEach((k, v) -> {

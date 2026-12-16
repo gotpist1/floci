@@ -187,8 +187,7 @@ class Ec2TransitGatewayRouteTargetIntegrationTest {
 
         Ec2Exception withTransitGateway = replaceRefused(request -> request.transitGatewayId(gateway)
                 .vpcEndpointId("vpce-0123456789abcdef0"));
-        Ec2Exception withLocalTarget = replaceRefused(request -> request.coreNetworkArn(
-                "arn:aws:networkmanager::" + ACCOUNT + ":core-network/core-network-0123456789abcdef0")
+        Ec2Exception withLocalTarget = replaceRefused(request -> request.vpcEndpointId("vpce-0123456789abcdef0")
                 .localTarget(true));
         Ec2Exception dryRun = replaceRefused(request -> request.transitGatewayId(gateway)
                 .vpcEndpointId("vpce-0123456789abcdef0").dryRun(true));
