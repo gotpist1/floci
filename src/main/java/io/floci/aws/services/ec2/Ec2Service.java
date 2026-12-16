@@ -2294,13 +2294,21 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         return networkAcls.scan(k -> true).stream()
                 .filter(a -> region.equals(a.getRegion()))
                 .filter(a -> ids.isEmpty() || ids.contains(a.getNetworkAclId()))
-                .filter(a -> matchesNetworkAclFilters(a, filters))
+                .filter(a -> matchesNetworkAclFilters(a, region, filters))
                 .collect(Collectors.toList());
     }
 
-    private boolean matchesNetworkAclFilters(NetworkAcl acl, List<Map.Entry<String, List<String>>> filters) {
+    private boolean matchesNetworkAclFilters(NetworkAcl acl, String region,
+                                             List<Map.Entry<String, List<String>>> filters) {
         for (Map.Entry<String, List<String>> f : filters) {
             List<String> values = f.getValue();
+            if (f.getKey().startsWith("tag:") || "tag-key".equals(f.getKey())) {
+                if (!matchesTagFilter(resourceTags(region, acl.getNetworkAclId()), f.getKey(), values,
+                        this::matchesValue)) {
+                    return false;
+                }
+                continue;
+            }
             boolean matches = switch (f.getKey()) {
                 case "network-acl-id" -> values.contains(acl.getNetworkAclId());
                 case "vpc-id" -> values.contains(acl.getVpcId());
@@ -2309,6 +2317,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                         acl.getAssociations().stream().anyMatch(a -> values.contains(a.getSubnetId()));
                 case "association.network-acl-association-id" ->
                         acl.getAssociations().stream().anyMatch(a -> values.contains(a.getNetworkAclAssociationId()));
+                case "association.association-id" ->
+                        acl.getAssociations().stream().anyMatch(a -> values.contains(a.getNetworkAclAssociationId()));
+                case "association.network-acl-id" ->
+                        acl.getAssociations().stream().anyMatch(a -> values.contains(a.getNetworkAclId()));
                 default -> true;
             };
             if (!matches) {
