@@ -1966,7 +1966,29 @@ public class Ec2QueryHandler {
         List<Tag> vpcTags = parseTagsForResource(p, "vpc");
         // Answered before Ec2Service checks the CIDR block and the tenancy, an order AWS does not document.
         checkDryRun(p);
-        Vpc vpc = service.createVpc(region, cidrBlock, false, amazonProvidedIpv6, p.getFirst("InstanceTenancy"));
+        String ipamPoolId = p.getFirst("Ipv4IpamPoolId");
+        IpamPoolAllocation allocation = null;
+        String vpcCidr = cidrBlock;
+        if ((cidrBlock == null || cidrBlock.isBlank()) && ipamPoolId != null && !ipamPoolId.isBlank()) {
+            allocation = ipamService.allocateForVpc(region, ipamPoolId, parseOptionalInt(p.getFirst("Ipv4NetmaskLength")));
+            vpcCidr = allocation.getCidr();
+        }
+        Vpc vpc;
+        try {
+            vpc = service.createVpc(region, vpcCidr, false, amazonProvidedIpv6, p.getFirst("InstanceTenancy"));
+        } catch (RuntimeException e) {
+            if (allocation != null) {
+                try {
+                    ipamService.releaseIpamPoolAllocation(region, ipamPoolId, allocation.getIpamPoolAllocationId(), null);
+                } catch (RuntimeException releaseFailure) {
+                    e.addSuppressed(releaseFailure);
+                }
+            }
+            throw e;
+        }
+        if (allocation != null) {
+            ipamService.assignAllocationToVpc(region, ipamPoolId, allocation.getIpamPoolAllocationId(), vpc.getVpcId());
+        }
         applyResourceTags(vpcTags, region, vpc.getVpcId());
         XmlBuilder xml = new XmlBuilder()
                 .start("CreateVpcResponse", AwsNamespaces.EC2)
@@ -1999,6 +2021,12 @@ public class Ec2QueryHandler {
 
     private Response handleDeleteVpc(MultivaluedMap<String, String> p, String region) {
         service.deleteVpc(region, p.getFirst("VpcId"), dryRun(p));
+        try {
+            ipamService.releaseVpcAllocations(region, p.getFirst("VpcId"));
+        } catch (RuntimeException e) {
+            // the VPC is gone: a block that cannot be given back is no reason to fail the deletion
+            LOG.warnv("Could not release the IPAM allocation of {0}: {1}", p.getFirst("VpcId"), e.getMessage());
+        }
         return booleanResponse("DeleteVpc");
     }
 
@@ -2942,6 +2970,9 @@ public class Ec2QueryHandler {
                 .elem("resourceOwner", allocation.getResourceOwner());
         if (allocation.getDescription() != null) {
             xml.elem("description", allocation.getDescription());
+        }
+        if (allocation.getResourceId() != null) {
+            xml.elem("resourceId", allocation.getResourceId());
         }
         xml.raw(tagSetXml(service.resourceTags(poolRegion, allocation.getIpamPoolAllocationId())))
                 .end(wrapper);

@@ -74,6 +74,9 @@ public class Ec2IpamService {
     private final Ec2Service ec2;
     private final Instance<RequestContext> requestContextInstance;
 
+    /** Held while a pool's allocations are read and changed, so two requests never take the same block. */
+    private final Object allocationLock = new Object();
+
     @Inject
     public Ec2IpamService(EmulatorConfig config, StorageFactory storageFactory, Ec2Service ec2,
                           Instance<RequestContext> requestContextInstance) {
@@ -748,6 +751,13 @@ public class Ec2IpamService {
     public IpamPoolAllocation allocateIpamPoolCidr(String region, String ipamPoolId,
                                                    Integer netmaskLength, String cidr,
                                                    String description, String clientToken, List<Tag> tags) {
+        synchronized (allocationLock) {
+            return allocateLocked(region, ipamPoolId, netmaskLength, cidr, description, clientToken, tags);
+        }
+    }
+
+    private IpamPoolAllocation allocateLocked(String region, String ipamPoolId, Integer netmaskLength, String cidr,
+                                              String description, String clientToken, List<Tag> tags) {
         OwnedPool ownedPool = requireOwnedPool(region, ipamPoolId);
         IpamPool pool = ownedPool.pool();
         Optional<IpamPoolAllocation> replay = Ec2ClientTokens.replay(clientToken, () -> pool.getAllocations().stream(),
@@ -801,6 +811,12 @@ public class Ec2IpamService {
 
     public boolean releaseIpamPoolAllocation(String region, String ipamPoolId,
                                              String ipamPoolAllocationId, String cidr) {
+        synchronized (allocationLock) {
+            return releaseLocked(region, ipamPoolId, ipamPoolAllocationId, cidr);
+        }
+    }
+
+    private boolean releaseLocked(String region, String ipamPoolId, String ipamPoolAllocationId, String cidr) {
         OwnedPool ownedPool = requireOwnedPool(region, ipamPoolId);
         IpamPool pool = ownedPool.pool();
         List<IpamPoolAllocation> released = pool.getAllocations().stream()
@@ -820,6 +836,40 @@ public class Ec2IpamService {
             deleteAllocationTags(ownedPool.accountId(), pool.getRegion(), allocation);
         }
         return true;
+    }
+
+    /** The CIDR a VPC created from a pool takes, the first free block of the netmask length. */
+    public IpamPoolAllocation allocateForVpc(String region, String ipamPoolId, Integer netmaskLength) {
+        if (netmaskLength == null) {
+            throw new AwsException("MissingParameter",
+                    "Ipv4NetmaskLength is required with Ipv4IpamPoolId.", 400);
+        }
+        return allocateIpamPoolCidr(region, ipamPoolId, netmaskLength, null, null, null, List.of());
+    }
+
+    /** Marks an allocation {@link #allocateForVpc} made as held by the VPC, which the pool's allocations then report. */
+    public void assignAllocationToVpc(String region, String ipamPoolId, String ipamPoolAllocationId, String vpcId) {
+        synchronized (allocationLock) {
+            OwnedPool ownedPool = requireOwnedPool(region, ipamPoolId);
+            for (IpamPoolAllocation allocation : ownedPool.pool().getAllocations()) {
+                if (ipamPoolAllocationId.equals(allocation.getIpamPoolAllocationId())) {
+                    allocation.setResourceType("vpc");
+                    allocation.setResourceId(vpcId);
+                }
+            }
+            savePool(ownedPool);
+        }
+    }
+
+    /** Gives back what a deleted VPC took from any pool of the Region. */
+    public void releaseVpcAllocations(String region, String vpcId) {
+        for (IpamPool pool : describeIpamPools(region, List.of(), List.of())) {
+            for (IpamPoolAllocation allocation : List.copyOf(pool.getAllocations())) {
+                if ("vpc".equals(allocation.getResourceType()) && vpcId.equals(allocation.getResourceId())) {
+                    releaseIpamPoolAllocation(region, pool.getIpamPoolId(), allocation.getIpamPoolAllocationId(), null);
+                }
+            }
+        }
     }
 
     public List<IpamPoolAllocation> getIpamPoolAllocations(String region, String ipamPoolId) {
