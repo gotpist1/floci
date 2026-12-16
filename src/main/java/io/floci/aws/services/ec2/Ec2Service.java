@@ -20661,11 +20661,51 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                 throw new AwsException("InvalidParameterValue",
                         "Network interface '" + networkInterfaceId + "' is currently in use", 400);
             }
-            releaseInterfaceAddresses(region, networkInterfaceId, true);
-            networkInterfaces.delete(key(region, networkInterfaceId));
-            removeTags(region, networkInterfaceId);
-            releasePrivateIps(region, ni.getSubnetId(), ni.getPrivateIpAddresses().stream()
-                    .map(NetworkInterfacePrivateIpAddress::getPrivateIpAddress).toList());
+            removeStandaloneNetworkInterface(region, ni);
+        }
+    }
+
+    private void removeStandaloneNetworkInterface(String region, NetworkInterface ni) {
+        releaseInterfaceAddresses(region, ni.getNetworkInterfaceId(), true);
+        networkInterfaces.delete(key(region, ni.getNetworkInterfaceId()));
+        removeTags(region, ni.getNetworkInterfaceId());
+        releasePrivateIps(region, ni.getSubnetId(), ni.getPrivateIpAddresses().stream()
+                .map(NetworkInterfacePrivateIpAddress::getPrivateIpAddress).toList());
+    }
+
+    /**
+     * Creates an interface an AWS service holds for the caller, the way Lambda holds one in each subnet of a
+     * function's VpcConfig: requester-managed, of the given {@code interfaceType} ({@code lambda}) and
+     * {@code in-use}, so the account sees it in DescribeNetworkInterfaces and filters it by group or type
+     * but cannot delete it. The service removes it through {@link #deleteServiceNetworkInterface}.
+     */
+    public NetworkInterface createServiceNetworkInterface(String region, String subnetId, String description,
+                                                          List<String> securityGroupIds, String interfaceType) {
+        // Both locks across the whole call, so no request sees or deletes the interface before it is typed and held.
+        synchronized (attachmentTopologyLock(region)) {
+            synchronized (privateIpAllocationLock) {
+                NetworkInterface ni = createNetworkInterface(region, subnetId, description, null, List.of(),
+                        securityGroupIds, List.of());
+                ni.setInterfaceType(interfaceType);
+                ni.setRequesterManaged(true);
+                ni.setStatus("in-use");
+                networkInterfaces.put(key(region, ni.getNetworkInterfaceId()), ni);
+                return ni;
+            }
+        }
+    }
+
+    /**
+     * Removes an interface {@link #createServiceNetworkInterface} made, whatever its status. Silent on one that is
+     * already gone or that an instance holds, so a teardown that runs twice is harmless.
+     */
+    public void deleteServiceNetworkInterface(String region, String networkInterfaceId) {
+        synchronized (privateIpAllocationLock) {
+            NetworkInterface ni = networkInterfaces.get(key(region, networkInterfaceId)).orElse(null);
+            if (ni == null || ni.getAttachment() != null) {
+                return;
+            }
+            removeStandaloneNetworkInterface(region, ni);
         }
     }
 
@@ -20726,6 +20766,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         if (ni.getAttachment() != null) {
             throw new AwsException("InvalidNetworkInterface.InUse",
                     "Interface: '" + networkInterfaceId + "' is currently in use.", 400);
+        }
+        if (ni.isRequesterManaged()) {
+            throw new AwsException("InvalidParameterValue",
+                    "Network interface '" + networkInterfaceId + "' is managed by an AWS service and cannot be attached",
+                    400);
         }
         Instance inst = getRequiredInstance(region, instanceId);
         if (!List.of("running", "stopped").contains(inst.getState().getName())) {

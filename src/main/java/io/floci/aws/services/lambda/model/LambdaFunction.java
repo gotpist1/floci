@@ -68,6 +68,11 @@ public class LambdaFunction {
      * VpcConfigResponse carries VpcId, while the VpcConfig request shape does not.
      */
     private String vpcId;
+    /**
+     * The network interfaces floci created in the function's subnets, one per subnet, while the function has a VpcConfig.
+     * Kept on {@code $LATEST} only; a published version shares them.
+     */
+    private List<String> vpcNetworkInterfaceIds = new ArrayList<>();
     private String snapStartApplyOn = "None";
     private String logFormat = "Text";
     private String applicationLogLevel;
@@ -206,6 +211,11 @@ public class LambdaFunction {
 
     public Map<String, Object> getVpcConfig() { return vpcConfig; }
     public void setVpcConfig(Map<String, Object> vpcConfig) { this.vpcConfig = vpcConfig; }
+
+    public List<String> getVpcNetworkInterfaceIds() { return vpcNetworkInterfaceIds; }
+    public void setVpcNetworkInterfaceIds(List<String> vpcNetworkInterfaceIds) {
+        this.vpcNetworkInterfaceIds = vpcNetworkInterfaceIds == null ? new ArrayList<>() : new ArrayList<>(vpcNetworkInterfaceIds);
+    }
 
     public String getVpcId() { return vpcId; }
     public void setVpcId(String vpcId) { this.vpcId = vpcId; }

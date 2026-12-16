@@ -1366,6 +1366,16 @@ As on AWS, where a function's network interfaces sit in the subnets its `VpcConf
 EC2's `DeleteSubnet` and `DeleteVpc` fail with `DependencyViolation` while a function, or a
 published version of one, names the subnet or is configured in the VPC.
 
+A function with a `VpcConfig` holds a network interface in each of its subnets, with its
+security groups, while `$LATEST` names them: a requester-managed interface of type `lambda`,
+`in-use`, described `AWS Lambda VPC ENI-<function>-<uuid>`. `DescribeNetworkInterfaces` lists it
+(for instance filtered by `group-id`), and the account cannot delete or attach it. Moving the
+function to other subnets or groups, detaching it, or deleting it releases the interface, so
+the security group can then be deleted at once, where AWS frees it some time after the
+function goes. Each function holds its own interfaces, where AWS shares one per subnet and set
+of groups among functions, and published versions hold none of their own. A subnet that cannot
+give an address is logged and skipped, and the function is still created.
+
 These checks validate the declaration. Function containers still use the configured
 Docker network. With Docker-backed VPC networks (`FLOCI_SERVICES_EC2_VPC_NETWORKS_ENABLED=true`
 and `FLOCI_SERVICES_EC2_MOCK=false`) and a known `VpcId`, the container also joins that VPC's

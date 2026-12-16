@@ -20,6 +20,8 @@ import io.floci.aws.core.resource.SupportedResourceType;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.ec2.Ec2Service;
 import io.floci.aws.services.ec2.VpcDependencyProvider;
+import io.floci.aws.services.ec2.model.GroupIdentifier;
+import io.floci.aws.services.ec2.model.NetworkInterface;
 import io.floci.aws.services.ec2.model.SecurityGroup;
 import io.floci.aws.services.ec2.model.Subnet;
 import io.floci.aws.services.iam.AccessDeniedMessages.PolicyType;
@@ -80,6 +82,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -1397,7 +1400,10 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
                 concurrencyLimiter.reset(arn);
             }
             codeStore.delete(ownerAccount(fn), region, functionName);
+            // The record as stored now: an update that ran since fn was read may have moved the interfaces.
+            List<String> networkInterfaceIds = findLatest(fn).orElse(fn).getVpcNetworkInterfaceIds();
             functionStore.delete(region, functionName);
+            releaseVpcNetworkInterfaces(region, networkInterfaceIds);
             // Again now the function is gone, for an Event invoke that read the count after the first call.
             if (executorService != null) {
                 executorService.dropPending(fn);
@@ -2971,6 +2977,101 @@ public class LambdaService implements ResourceProvider, VpcDependencyProvider {
             });
         } else {
             functionStore.save(region, fn);
+        }
+        syncVpcNetworkInterfaces(region, fn);
+    }
+
+    /**
+     * Gives {@code $LATEST} a network interface in each subnet of its VpcConfig, and takes away the ones its VpcConfig
+     * no longer asks for. Lambda holds them for the function, so DescribeNetworkInterfaces shows them as {@code lambda}
+     * interfaces in the function's subnets, with its groups. A subnet EC2 does not know gets none, as the function
+     * itself is accepted with one. A subnet that cannot give an interface (no free address) is logged and skipped, and
+     * the interface it already held stays until one can replace it. Unlike AWS, each function holds its own interfaces,
+     * where AWS shares one per subnet and set of groups.
+     */
+    private void syncVpcNetworkInterfaces(String region, LambdaFunction saved) {
+        if (ec2Service == null || !"$LATEST".equals(saved.getVersion())) {
+            return;
+        }
+        synchronized (lockForConcurrencyOp(saved.getFunctionArn())) {
+            LambdaFunction fn = findLatest(saved).orElse(null);
+            if (fn == null) {
+                return;
+            }
+            List<String> subnets = fn.getVpcConfig() == null ? List.of() : vpcResourceIds(fn.getVpcConfig(), "SubnetIds");
+            List<String> groups = fn.getVpcConfig() == null ? List.of()
+                    : vpcResourceIds(fn.getVpcConfig(), "SecurityGroupIds");
+            List<String> wanted = groups.isEmpty() ? List.of() : subnets.stream().distinct().toList();
+            Set<String> wantedGroups = new TreeSet<>(groups);
+            List<String> held = List.copyOf(fn.getVpcNetworkInterfaceIds());
+            Map<String, String> keptBySubnet = new LinkedHashMap<>();
+            Map<String, String> staleBySubnet = new LinkedHashMap<>();
+            List<String> unwanted = new ArrayList<>();
+            if (!held.isEmpty()) {
+                for (NetworkInterface ni : ec2Service.describeNetworkInterfaces(region, List.of(),
+                        Map.of("network-interface-id", held)).networkInterfaces()) {
+                    Set<String> niGroups = ni.getGroups().stream().map(GroupIdentifier::getGroupId)
+                            .collect(Collectors.toCollection(TreeSet::new));
+                    if (wanted.contains(ni.getSubnetId()) && niGroups.equals(wantedGroups)
+                            && keptBySubnet.putIfAbsent(ni.getSubnetId(), ni.getNetworkInterfaceId()) == null) {
+                        continue;
+                    }
+                    if (wanted.contains(ni.getSubnetId()) && staleBySubnet.putIfAbsent(ni.getSubnetId(),
+                            ni.getNetworkInterfaceId()) == null) {
+                        continue;
+                    }
+                    unwanted.add(ni.getNetworkInterfaceId());
+                }
+            }
+            List<String> created = new ArrayList<>();
+            try {
+                for (String subnetId : wanted) {
+                    if (keptBySubnet.containsKey(subnetId)) {
+                        continue;
+                    }
+                    try {
+                        if (ec2Service.describeSubnets(region, List.of(subnetId), Map.of()).isEmpty()) {
+                            continue;
+                        }
+                        created.add(ec2Service.createServiceNetworkInterface(region, subnetId,
+                                "AWS Lambda VPC ENI-" + fn.getFunctionName() + "-" + UUID.randomUUID(), groups,
+                                "lambda").getNetworkInterfaceId());
+                        String replaced = staleBySubnet.remove(subnetId);
+                        if (replaced != null) {
+                            unwanted.add(replaced);
+                        }
+                    } catch (AwsException e) {
+                        LOG.warnv("Could not create a network interface for {0} in {1}: {2}",
+                                fn.getFunctionName(), subnetId, e.getMessage());
+                    }
+                }
+                List<String> now = new ArrayList<>(keptBySubnet.values());
+                now.addAll(staleBySubnet.values());
+                now.addAll(created);
+                if (!now.equals(held)) {
+                    fn.setVpcNetworkInterfaceIds(now);
+                    functionStore.save(region, fn);
+                }
+            } catch (RuntimeException e) {
+                created.forEach(id -> releaseQuietly(region, id));
+                throw e;
+            }
+            unwanted.forEach(id -> releaseQuietly(region, id));
+        }
+    }
+
+    private void releaseQuietly(String region, String networkInterfaceId) {
+        try {
+            ec2Service.deleteServiceNetworkInterface(region, networkInterfaceId);
+        } catch (RuntimeException e) {
+            LOG.warnv("Could not release network interface {0}: {1}", networkInterfaceId, e.getMessage());
+        }
+    }
+
+    /** Gives back the interfaces a deleted function held. */
+    private void releaseVpcNetworkInterfaces(String region, List<String> networkInterfaceIds) {
+        if (ec2Service != null) {
+            networkInterfaceIds.forEach(id -> releaseQuietly(region, id));
         }
     }
 
