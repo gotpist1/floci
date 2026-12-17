@@ -67,6 +67,8 @@ public class EksCapabilityService {
             TYPE_ARGOCD, "3.1.8-eks-1", TYPE_ACK, "1.0.0-eks-1", TYPE_KRO, "0.5.1-eks-1");
 
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_-]+");
+    private static final Pattern ENDPOINT_PREFIX = Pattern.compile("[a-z0-9]([a-z0-9-]*[a-z0-9])?");
+    private static final Pattern ACK_SERVICE = Pattern.compile("[a-z][a-z0-9]*");
     private static final Pattern NAMESPACE = Pattern.compile("[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?");
     private static final int DEFAULT_PAGE_SIZE = 100;
     private static final int MAX_PAGE_SIZE = 100;
@@ -234,6 +236,14 @@ public class EksCapabilityService {
                 }
                 configuration = updateArgoCd(current.configuration(), request.configuration().argoCd(), params);
             }
+            if (request.configuration() != null && request.configuration().ack() != null) {
+                if (!TYPE_ACK.equals(current.type())) {
+                    throw new AwsException("InvalidParameterException",
+                            "ack configuration is only valid for an " + TYPE_ACK + " capability", 400);
+                }
+                configuration = new CapabilityConfiguration(null,
+                        mergeAck(current.configuration().ack(), request.configuration().ack(), params));
+            }
         }
         double now = EpochSeconds.fromInstant(Instant.now());
         Capability updated = new Capability(current.capabilityName(), current.arn(), current.clusterName(),
@@ -258,6 +268,8 @@ public class EksCapabilityService {
         String key = key(cluster, capabilityName);
         AccountAwareStorageBackend.putInAccount(deletedArns, stored.accountId(), key, stored.capability().arn());
         AccountAwareStorageBackend.deleteInAccount(storage, stored.accountId(), key);
+        purgeUpdates(cluster, stored);
+        forgetSecret(cluster, stored.capability());
         Capability c = stored.capability();
         LOG.infov("Deleted EKS capability {0} on cluster {1}", capabilityName, cluster.getName());
         return respond(new StoredCapability(new Capability(c.capabilityName(), c.arn(), c.clusterName(), c.type(),
@@ -298,7 +310,7 @@ public class EksCapabilityService {
         return new PaginatedResult<>(page.items().stream().map(Update::id).toList(), page.nextToken());
     }
 
-    /** The ARN of a capability EKS holds or held, so a scoped IAM policy still authorizes the waiter of its deletion. */
+    /** The ARN of a capability EKS holds or held, so a scoped IAM policy still authorizes its deletion waiter. */
     public Optional<String> authorizationArn(Cluster cluster, String capabilityName) {
         if (capabilityName == null || capabilityName.isBlank()) {
             return Optional.empty();
@@ -315,8 +327,28 @@ public class EksCapabilityService {
             return;
         }
         String p = prefix(cluster);
+        for (StoredCapability stored : AccountAwareStorageBackend.scanInAccount(storage, account(cluster),
+                key -> key.startsWith(p))) {
+            forgetSecret(cluster, stored.capability());
+        }
         for (StorageBackend<String, ?> store : List.of(storage, updatesStorage, deletedArns)) {
             store.keys().stream().filter(k -> k.startsWith(p)).toList().forEach(store::delete);
+        }
+    }
+
+    private void purgeUpdates(Cluster cluster, StoredCapability stored) {
+        String p = prefix(cluster);
+        for (String key : updatesStorage.keys().stream().filter(k -> k.startsWith(p)).toList()) {
+            AccountAwareStorageBackend.getInAccount(updatesStorage, stored.accountId(), key)
+                    .filter(u -> u.capabilityName().equalsIgnoreCase(stored.capability().capabilityName()))
+                    .ifPresent(u -> AccountAwareStorageBackend.deleteInAccount(updatesStorage, stored.accountId(),
+                            key));
+        }
+    }
+
+    private void forgetSecret(Cluster cluster, Capability capability) {
+        if (TYPE_ARGOCD.equals(capability.type())) {
+            argoCd.forget(cluster, namespaceOf(capability));
         }
     }
 
@@ -366,55 +398,83 @@ public class EksCapabilityService {
                         namespaceOf(stored.capability())));
     }
 
+    /** Whether {@code cluster} holds the capability {@code id}, not one made on a cluster it replaced. */
+    boolean heldBy(Cluster cluster, String id) {
+        String p = prefix(cluster);
+        return AccountAwareStorageBackend.scanInAccount(storage, account(cluster), key -> key.startsWith(p)).stream()
+                .anyMatch(stored -> id.equals(stored.id()));
+    }
+
     /**
-     * Brings the capabilities up again after a restart: one still CREATING is finished, and an ArgoCD one has what it
-     * keeps in its cluster applied again, since the cluster may have been made anew. Runs off the caller, as
-     * {@code lookup} has to wait for clusters that are still starting.
+     * Brings the capabilities up again after a restart: one still CREATING, or CREATE_FAILED, is tried again, and an
+     * ArgoCD one has its cluster side applied again, as the cluster may have been made anew. Runs off the caller.
      */
     void restore(ClusterLookup lookup) {
         for (AccountAwareStorageBackend.AccountEntry<StoredCapability> entry
                 : AccountAwareStorageBackend.entriesInEveryAccount(storage, null, key -> true)) {
             StoredCapability stored = entry.value();
             AwsArnUtils.Arn arn = AwsArnUtils.parse(stored.capability().arn());
-            executor.execute(() -> lookup.find(stored.accountId(), arn.region(), stored.capability().clusterName())
-                    .ifPresent(cluster -> complete(cluster, stored)));
+            executor.execute(() -> {
+                Optional<Cluster> cluster = lookup.find(stored.accountId(), arn.region(),
+                        stored.capability().clusterName());
+                if (cluster.isEmpty()) {
+                    LOG.warnv("Cluster {0} of the {1} capability {2} was not found, so it is left as it is",
+                            stored.capability().clusterName(), stored.capability().type(),
+                            stored.capability().capabilityName());
+                    return;
+                }
+                complete(cluster.get(), stored);
+            });
         }
     }
 
     /**
-     * Does the cluster side, then turns a CREATING capability ACTIVE, or CREATE_FAILED with the cluster as unreachable
-     * when that failed. The capability is left alone when it was deleted meanwhile. For one already ACTIVE this only
+     * Does the cluster side, then turns a CREATING (or, after a restart, CREATE_FAILED) capability ACTIVE, or
+     * CREATE_FAILED when that failed. A capability deleted meanwhile is left alone. For one already ACTIVE this only
      * applies the cluster side again, and a failure is logged.
      */
     private void complete(Cluster cluster, StoredCapability stored) {
         Capability capability = stored.capability();
-        String failure = null;
         try {
-            if (TYPE_ARGOCD.equals(capability.type()) && argoCd.hasKubernetes(cluster)) {
-                argoCd.install(cluster, namespaceOf(capability));
+            String failure = null;
+            try {
+                if (TYPE_ARGOCD.equals(capability.type()) && argoCd.hasKubernetes(cluster)) {
+                    argoCd.install(cluster, namespaceOf(capability));
+                }
+            } catch (RuntimeException e) {
+                LOG.warnv(e, "Could not bring up the {0} capability {1} on EKS cluster {2}", capability.type(),
+                        capability.capabilityName(), cluster.getName());
+                failure = e.getMessage();
             }
+            finish(cluster, stored, failure);
         } catch (RuntimeException e) {
-            LOG.warnv(e, "Could not bring up the {0} capability {1} on EKS cluster {2}", capability.type(),
-                    capability.capabilityName(), cluster.getName());
-            failure = e.getMessage();
+            LOG.errorv(e, "Could not record the outcome for the {0} capability {1} on EKS cluster {2}",
+                    capability.type(), capability.capabilityName(), cluster.getName());
+            try {
+                finish(cluster, stored, "The capability could not be recorded: " + e.getMessage());
+            } catch (RuntimeException unrecorded) {
+                LOG.errorv(unrecorded, "Could not mark the capability {0} of EKS cluster {1} as failed",
+                        capability.capabilityName(), cluster.getName());
+            }
         }
-        String status = failure == null ? "ACTIVE" : "CREATE_FAILED";
+    }
+
+    private synchronized void finish(Cluster cluster, StoredCapability stored, String failure) {
+        String key = key(cluster, stored.capability().capabilityName());
+        Optional<StoredCapability> latest = AccountAwareStorageBackend.getInAccount(storage, stored.accountId(), key)
+                .filter(found -> found.id().equals(stored.id())
+                        && Set.of("CREATING", "CREATE_FAILED").contains(found.capability().status()));
+        if (latest.isEmpty()) {
+            return;
+        }
+        Capability c = latest.get().capability();
         Capability.Health health = failure == null ? new Capability.Health(List.of())
                 : new Capability.Health(List.of(new Capability.Issue("ClusterUnreachable", failure)));
-        synchronized (this) {
-            String key = key(cluster, capability.capabilityName());
-            Optional<StoredCapability> latest = AccountAwareStorageBackend.getInAccount(storage, stored.accountId(),
-                    key).filter(found -> found.id().equals(stored.id()) && "CREATING".equals(found.capability().status()));
-            if (latest.isEmpty()) {
-                return;
-            }
-            Capability c = latest.get().capability();
-            Capability finished = new Capability(c.capabilityName(), c.arn(), c.clusterName(), c.type(), c.roleArn(),
-                    status, c.version(), c.configuration(), c.tags(), health, c.createdAt(),
-                    EpochSeconds.fromInstant(Instant.now()), c.deletePropagationPolicy());
-            AccountAwareStorageBackend.putInAccount(storage, stored.accountId(), key,
-                    new StoredCapability(finished, stored.id(), stored.accountId(), stored.clientRequestToken()));
-        }
+        Capability finished = new Capability(c.capabilityName(), c.arn(), c.clusterName(), c.type(), c.roleArn(),
+                failure == null ? "ACTIVE" : "CREATE_FAILED", c.version(), c.configuration(), c.tags(), health,
+                c.createdAt(), EpochSeconds.fromInstant(Instant.now()), c.deletePropagationPolicy());
+        AccountAwareStorageBackend.putInAccount(storage, stored.accountId(), key,
+                new StoredCapability(finished, stored.id(), stored.accountId(), stored.clientRequestToken()));
     }
 
     private StoredCapability require(Cluster cluster, String capabilityName) {
@@ -437,7 +497,8 @@ public class EksCapabilityService {
         String serverUrl = baseUrl.get() + SERVER_PATH + stored.id();
         return new Capability(c.capabilityName(), c.arn(), c.clusterName(), c.type(), c.roleArn(), c.status(),
                 c.version(), new CapabilityConfiguration(new CapabilityConfiguration.ArgoCd(argo.namespace(),
-                        argo.awsIdc(), argo.rbacRoleMappings(), argo.networkAccess(), serverUrl)),
+                        argo.awsIdc(), argo.rbacRoleMappings(), argo.networkAccess(), serverUrl,
+                        argo.endpointPrefix()), c.configuration().ack()),
                 c.tags(), c.health(), c.createdAt(), c.modifiedAt(), c.deletePropagationPolicy());
     }
 
@@ -456,11 +517,20 @@ public class EksCapabilityService {
     private CapabilityConfiguration createConfiguration(Cluster cluster, String type,
                                                         CapabilityConfiguration requested) {
         CapabilityConfiguration.ArgoCd argo = requested == null ? null : requested.argoCd();
+        CapabilityConfiguration.Ack ack = requested == null ? null : requested.ack();
+        if (argo != null && !TYPE_ARGOCD.equals(type)) {
+            throw new AwsException("InvalidParameterException",
+                    "argoCd configuration is only valid for an " + TYPE_ARGOCD + " capability", 400);
+        }
+        if (ack != null && !TYPE_ACK.equals(type)) {
+            throw new AwsException("InvalidParameterException",
+                    "ack configuration is only valid for an " + TYPE_ACK + " capability", 400);
+        }
+        if (TYPE_ACK.equals(type)) {
+            // As EKS reports the setting in effect: cross-namespace references off and no service disabled by default.
+            return new CapabilityConfiguration(null, mergeAck(null, ack, null));
+        }
         if (!TYPE_ARGOCD.equals(type)) {
-            if (argo != null) {
-                throw new AwsException("InvalidParameterException",
-                        "argoCd configuration is only valid for an " + TYPE_ARGOCD + " capability", 400);
-            }
             return null;
         }
         if (argo == null || argo.awsIdc() == null || isBlank(argo.awsIdc().idcInstanceArn())) {
@@ -472,6 +542,12 @@ public class EksCapabilityService {
         if (!NAMESPACE.matcher(namespace).matches()) {
             throw new AwsException("InvalidParameterException",
                     "configuration.argoCd.namespace must be a valid Kubernetes namespace name: " + namespace, 400);
+        }
+        if (argo.endpointPrefix() != null && (argo.endpointPrefix().length() > 50
+                || !ENDPOINT_PREFIX.matcher(argo.endpointPrefix()).matches())) {
+            throw new AwsException("InvalidParameterException",
+                    "configuration.argoCd.endpointPrefix must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ and be at most "
+                            + "50 characters: " + argo.endpointPrefix(), 400);
         }
         String idcInstanceArn = argo.awsIdc().idcInstanceArn();
         if (!AwsArnUtils.isArnFor(idcInstanceArn, "sso", "instance")) {
@@ -487,10 +563,40 @@ public class EksCapabilityService {
         List<CapabilityConfiguration.RoleMapping> mappings = argo.rbacRoleMappings() == null ? List.of()
                 : argo.rbacRoleMappings();
         mappings.forEach(EksCapabilityService::validateRoleMapping);
-        CapabilityConfiguration.NetworkAccess network = argo.networkAccess();
         return new CapabilityConfiguration(new CapabilityConfiguration.ArgoCd(namespace,
                 new CapabilityConfiguration.AwsIdc(idcInstanceArn, idcRegion, managedApplication),
-                mappings.isEmpty() ? null : List.copyOf(mappings), network, null));
+                mappings.isEmpty() ? null : List.copyOf(mappings), argo.networkAccess(), null,
+                argo.endpointPrefix()), null);
+    }
+
+    /** The ACK setting after {@code change}, what it leaves out keeping its value in {@code current}. */
+    private static CapabilityConfiguration.Ack mergeAck(CapabilityConfiguration.Ack current,
+                                                       CapabilityConfiguration.Ack change, List<UpdateParam> params) {
+        Boolean crossNamespace = current == null ? Boolean.FALSE : current.enableCrossNamespace();
+        List<String> disabled = current == null ? List.of() : current.disabledServices();
+        if (change != null && change.enableCrossNamespace() != null) {
+            crossNamespace = change.enableCrossNamespace();
+            if (params != null) {
+                params.add(new UpdateParam("EnableCrossNamespace", crossNamespace.toString()));
+            }
+        }
+        if (change != null && change.disabledServices() != null) {
+            if (change.disabledServices().size() > 200) {
+                throw new AwsException("InvalidParameterException",
+                        "configuration.ack.disabledServices holds at most 200 services", 400);
+            }
+            for (String service : change.disabledServices()) {
+                if (service == null || service.length() > 63 || !ACK_SERVICE.matcher(service).matches()) {
+                    throw new AwsException("InvalidParameterException",
+                            "configuration.ack.disabledServices names must match ^[a-z][a-z0-9]*$: " + service, 400);
+                }
+            }
+            disabled = List.copyOf(change.disabledServices());
+            if (params != null) {
+                params.add(new UpdateParam("DisabledServices", MAPPER.writeValueAsString(disabled)));
+            }
+        }
+        return new CapabilityConfiguration.Ack(crossNamespace, disabled);
     }
 
     private static CapabilityConfiguration updateArgoCd(CapabilityConfiguration current,
@@ -502,8 +608,10 @@ public class EksCapabilityService {
             argo.rbacRoleMappings().forEach(m -> byRole.put(m.role(), new ArrayList<>(m.identities())));
         }
         if (change.rbacRoleMappings() != null) {
-            List<CapabilityConfiguration.RoleMapping> add = nullToEmpty(change.rbacRoleMappings().addOrUpdateRoleMappings());
-            List<CapabilityConfiguration.RoleMapping> remove = nullToEmpty(change.rbacRoleMappings().removeRoleMappings());
+            List<CapabilityConfiguration.RoleMapping> add =
+                    nullToEmpty(change.rbacRoleMappings().addOrUpdateRoleMappings());
+            List<CapabilityConfiguration.RoleMapping> remove =
+                    nullToEmpty(change.rbacRoleMappings().removeRoleMappings());
             add.forEach(EksCapabilityService::validateRoleMapping);
             remove.forEach(EksCapabilityService::validateRoleMapping);
             for (CapabilityConfiguration.RoleMapping mapping : add) {
@@ -533,7 +641,7 @@ public class EksCapabilityService {
             params.add(new UpdateParam("NetworkAccess", MAPPER.writeValueAsString(network)));
         }
         return new CapabilityConfiguration(new CapabilityConfiguration.ArgoCd(argo.namespace(), argo.awsIdc(),
-                mappings.isEmpty() ? null : mappings, network, null));
+                mappings.isEmpty() ? null : mappings, network, null, argo.endpointPrefix()), current.ack());
     }
 
     private static <T> List<T> nullToEmpty(List<T> list) {
@@ -598,10 +706,12 @@ public class EksCapabilityService {
         }
         if (iam != null) {
             String roleName = AwsArnShapes.roleName(arn)
-                    .orElseThrow(() -> new AwsException("InvalidParameterException", "roleArn must identify an IAM role", 400));
+                    .orElseThrow(() -> new AwsException("InvalidParameterException",
+                            "roleArn must identify an IAM role", 400));
             iam.findRole(arn.accountId(), roleName)
                     .filter(role -> IamService.roleArnMatches(roleArn, role))
-                    .orElseThrow(() -> new AwsException("InvalidParameterException", "Role not found: " + roleArn, 400));
+                    .orElseThrow(() -> new AwsException("InvalidParameterException",
+                            "Role not found: " + roleArn, 400));
         }
     }
 

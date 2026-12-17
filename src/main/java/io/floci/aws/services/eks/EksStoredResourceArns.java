@@ -17,8 +17,8 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * IAM's lookups of what EKS holds, for the {@code eks} namespace: the node group, add-on, capability, Fargate profile or access
- * entry a request names by its cluster and its name or principal, whose ARN ends in an id EKS minted, which the
+ * IAM's lookups of what EKS holds, for the {@code eks} namespace: the node group, add-on, capability, Fargate
+ * profile or access entry a request names by its cluster and its name or principal, whose ARN ends in an id EKS minted, which the
  * generated request-resource table asks EKS to find, what an access entry records, and the tags of what EKS holds.
  */
 @ApplicationScoped

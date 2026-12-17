@@ -148,7 +148,6 @@ public class EksController {
     @Path("/clusters/{name}")
     public Response deleteCluster(@PathParam("name") String name) {
         Cluster cluster = eksService.deleteClusterInRequestRegion(name);
-        capabilities.deleteClusterCapabilities(cluster);
         return Response.ok(Map.of("cluster", toClusterResponse(cluster))).build();
     }
 

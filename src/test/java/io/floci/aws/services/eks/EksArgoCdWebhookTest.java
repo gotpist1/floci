@@ -114,6 +114,14 @@ class EksArgoCdWebhookTest {
         assertFalse(EksArgoCdWebhook.signatureMatches("s3cret", BODY, good.toUpperCase()));
     }
 
+    @Test
+    void theEventHeaderCanBeCheckedBeforeTheBodyIsRead() {
+        assertEquals(Optional.empty(), EksArgoCdWebhook.checkEvent("push"));
+        assertEquals(400, EksArgoCdWebhook.checkEvent("issues").orElseThrow().status());
+        assertEquals(400, EksArgoCdWebhook.checkEvent(null).orElseThrow().status());
+        assertEquals(400, EksArgoCdWebhook.checkEvent("").orElseThrow().status());
+    }
+
     static String sign(String secret, byte[] body) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");

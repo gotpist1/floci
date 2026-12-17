@@ -8,6 +8,7 @@ import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.MissingNode;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -125,11 +126,13 @@ public class EksArgoCdEmulation {
     }
 
     /**
-     * The GitHub webhook shared secret the cluster holds for the ArgoCD capability in {@code namespace}, read afresh
-     * unless it was read in the last few seconds: the secret is synced into the cluster after the capability exists,
-     * and changes when it is rotated. Empty while there is none, as for ArgoCD itself, which then takes any webhook.
+     * The GitHub webhook shared secret the cluster holds for the capability in {@code namespace}, read afresh unless it
+     * was read in the last few seconds, since it is synced into the cluster after the capability exists. Empty while
+     * there is none, as for ArgoCD itself, which then takes any webhook. Only named secrets are read, never a list of
+     * the namespace's: the one EKS names, one labelled as a webhook secret, then ArgoCD's own {@code argocd-secret}.
      *
-     * @throws IllegalStateException when the cluster could not be asked, which says nothing about the secret
+     * @throws IllegalStateException when the cluster could not be asked, or a webhook secret exists but holds no usable
+     *                               value, so the webhook neither opens nor takes a delivery on a guess
      */
     Optional<String> webhookSecret(Cluster cluster, String namespace) {
         String cacheKey = cluster.getArn() + "/" + namespace;
@@ -138,56 +141,66 @@ public class EksArgoCdEmulation {
         if (cached != null && now.isBefore(cached.readAt().plus(SECRET_CACHE_TTL))) {
             return cached.secret();
         }
-        ContainerExec.Result result = kubectl.run(cluster, new String[]{"kubectl", "--request-timeout=5s", "get",
-                "secrets", "-n", namespace, "-o", "json"}, KUBECTL_TIMEOUT_SECONDS);
-        if (result.timedOut() || result.exitCode() != 0) {
-            throw new IllegalStateException("Could not read the secrets of namespace " + namespace + " of cluster "
-                    + cluster.getName() + ": " + result.summary());
-        }
-        Optional<String> secret = pickWebhookSecret(result.stdout());
+        Optional<String> secret = readWebhookSecret(cluster, namespace);
         secretCache.put(cacheKey, new CachedSecret(secret, now));
         return secret;
     }
 
-    /**
-     * The webhook secret of a {@code kubectl get secrets -o json} list: the one labelled as a webhook secret or named
-     * as EKS names it, else the one ArgoCD's own {@code argocd-secret} holds. A secret with an empty value is none.
-     */
-    static Optional<String> pickWebhookSecret(String secretListJson) {
-        JsonNode items;
-        try {
-            items = MAPPER.readTree(secretListJson).path("items");
-        } catch (RuntimeException e) {
-            throw new IllegalStateException("kubectl returned no JSON for the secrets: " + e.getMessage(), e);
-        }
-        String own = null;
-        String fallback = null;
-        for (JsonNode item : items) {
-            String name = item.path("metadata").path("name").asString("");
-            String label = item.path("metadata").path("labels").path(WEBHOOK_SECRET_LABEL).asString("");
-            String value = decode(item.path("data").path(WEBHOOK_SECRET_KEY).asString("")).orElse(null);
-            if (value == null) {
-                continue;
-            }
-            if (WEBHOOK_SECRET_LABEL_VALUE.equals(label) || WEBHOOK_SECRET_NAME.equals(name)) {
-                own = own == null ? value : own;
-            } else if (ARGOCD_SECRET_NAME.equals(name)) {
-                fallback = value;
-            }
-        }
-        return Optional.ofNullable(own != null ? own : fallback);
+    /** Forgets what was read for a capability's namespace, so a recreated one reads the cluster again. */
+    void forget(Cluster cluster, String namespace) {
+        secretCache.remove(cluster.getArn() + "/" + namespace);
     }
 
-    private static Optional<String> decode(String base64) {
-        if (base64.isEmpty()) {
-            return Optional.empty();
+    private Optional<String> readWebhookSecret(Cluster cluster, String namespace) {
+        JsonNode named = get(cluster, namespace, "secret", WEBHOOK_SECRET_NAME);
+        if (!named.isMissingNode()) {
+            return Optional.of(value(named));
+        }
+        for (JsonNode labelled : get(cluster, namespace, "secrets", "-l",
+                WEBHOOK_SECRET_LABEL + "=" + WEBHOOK_SECRET_LABEL_VALUE).path("items")) {
+            return Optional.of(value(labelled));
+        }
+        JsonNode own = get(cluster, namespace, "secret", ARGOCD_SECRET_NAME);
+        return own.isMissingNode() || own.path("data").path(WEBHOOK_SECRET_KEY).isMissingNode()
+                ? Optional.empty() : Optional.of(value(own));
+    }
+
+    /** {@code kubectl get <kind> <args> -o json}: the object, or a missing node for one the cluster does not have. */
+    private JsonNode get(Cluster cluster, String namespace, String kind, String... selector) {
+        List<String> command = new ArrayList<>(List.of("kubectl", "--request-timeout=5s", "get", kind));
+        command.addAll(List.of(selector));
+        command.addAll(List.of("-n", namespace, "-o", "json"));
+        if (selector.length == 1) {
+            command.add("--ignore-not-found");
+        }
+        ContainerExec.Result result = kubectl.run(cluster, command.toArray(String[]::new), KUBECTL_TIMEOUT_SECONDS);
+        if (result.timedOut() || result.exitCode() != 0) {
+            throw new IllegalStateException("Could not read " + kind + " " + String.join(" ", selector)
+                    + " of namespace " + namespace + " of cluster " + cluster.getName() + ": " + result.summary());
+        }
+        if (result.stdout().isBlank()) {
+            return MissingNode.getInstance();
         }
         try {
-            String value = new String(Base64.getDecoder().decode(base64), StandardCharsets.UTF_8);
-            return value.isEmpty() ? Optional.empty() : Optional.of(value);
-        } catch (IllegalArgumentException e) {
-            return Optional.empty();
+            return MAPPER.readTree(result.stdout());
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("kubectl returned no JSON for " + kind + ": " + e.getMessage(), e);
         }
+    }
+
+    /** The decoded {@link #WEBHOOK_SECRET_KEY} of a secret; a value that is missing, empty or not base64 is refused. */
+    private static String value(JsonNode secret) {
+        String name = secret.path("metadata").path("name").asString("");
+        String encoded = secret.path("data").path(WEBHOOK_SECRET_KEY).asString("");
+        try {
+            String decoded = new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8);
+            if (!decoded.isEmpty()) {
+                return decoded;
+            }
+        } catch (IllegalArgumentException invalid) {
+            // Refused below, as an empty value is.
+        }
+        throw new IllegalStateException("Secret " + name + " holds no usable " + WEBHOOK_SECRET_KEY);
     }
 
     /** The namespace and the two CRDs as one {@code List} for {@code kubectl apply}. */

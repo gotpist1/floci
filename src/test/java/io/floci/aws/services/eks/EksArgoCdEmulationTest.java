@@ -189,65 +189,99 @@ class EksArgoCdEmulationTest {
         assertTrue(emulation(new FakeKubectl(clock)).hasKubernetes(cluster()));
     }
 
+    private static final String NAMED = "argocd-webhook-creds-secret";
+
     @Test
-    void theWebhookSecretIsTheOneTheEksCapabilityDocuments() {
+    void theWebhookSecretIsTheNamedOneEksDocumentsAndNothingIsListed() {
         MovableClock clock = new MovableClock();
         FakeKubectl kubectl = new FakeKubectl(clock);
-        kubectl.answer = command -> ok(secrets(
-                secret("unrelated", null, "webhook.github.secret", "nope"),
-                secret("argocd-webhook-creds-secret", "webhook", "webhook.github.secret", "hunter2")));
+        kubectl.answer = command -> ok(secret(NAMED, "webhook", "webhook.github.secret", "hunter2"));
 
         Optional<String> secret = emulation(kubectl).webhookSecret(cluster(), "argocd");
 
         assertEquals(Optional.of("hunter2"), secret);
-        assertEquals(List.of("kubectl", "--request-timeout=5s", "get", "secrets", "-n", "argocd", "-o", "json"),
-                kubectl.commands.get(0));
+        assertEquals(List.of(List.of("kubectl", "--request-timeout=5s", "get", "secret", NAMED, "-n", "argocd", "-o",
+                "json", "--ignore-not-found")), kubectl.commands);
     }
 
     @Test
-    void aSecretLabelledAsAWebhookSecretIsReadWhateverItsName() {
-        String json = secrets(secret("another-name", "webhook", "webhook.github.secret", "labelled"));
+    void aSecretLabelledAsAWebhookSecretIsReadByLabelWhateverItsName() {
+        MovableClock clock = new MovableClock();
+        FakeKubectl kubectl = new FakeKubectl(clock);
+        kubectl.answer = command -> command.contains("-l")
+                ? ok(secrets(secret("another-name", "webhook", "webhook.github.secret", "labelled"))) : ok("");
 
-        assertEquals(Optional.of("labelled"), EksArgoCdEmulation.pickWebhookSecret(json));
+        assertEquals(Optional.of("labelled"), emulation(kubectl).webhookSecret(cluster(), "argocd"));
+        assertTrue(kubectl.commands.stream().anyMatch(c -> c.contains("argocd.argoproj.io/secret-type=webhook")));
+        assertTrue(kubectl.commands.stream().noneMatch(c -> c.contains("get") && c.contains("secrets")
+                && !c.contains("-l")), "no read lists a namespace's secrets");
     }
 
     @Test
-    void aWebhookSecretWinsOverArgoCdsOwnSecret() {
-        String json = secrets(
-                secret("argocd-secret", null, "webhook.github.secret", "native"),
-                secret("argocd-webhook-creds-secret", "webhook", "webhook.github.secret", "managed"));
+    void argoCdsOwnSecretIsTheLastResort() {
+        MovableClock clock = new MovableClock();
+        FakeKubectl kubectl = new FakeKubectl(clock);
+        kubectl.answer = command -> command.contains("argocd-secret")
+                ? ok(secret("argocd-secret", null, "webhook.github.secret", "native")) : ok("");
 
-        assertEquals(Optional.of("managed"), EksArgoCdEmulation.pickWebhookSecret(json));
-        assertEquals(Optional.of("native"), EksArgoCdEmulation.pickWebhookSecret(
-                secrets(secret("argocd-secret", null, "webhook.github.secret", "native"))));
+        assertEquals(Optional.of("native"), emulation(kubectl).webhookSecret(cluster(), "argocd"));
     }
 
     @Test
-    void thereIsNoSecretUntilOneHoldsAValue() {
-        assertEquals(Optional.empty(), EksArgoCdEmulation.pickWebhookSecret(secrets()));
-        assertEquals(Optional.empty(), EksArgoCdEmulation.pickWebhookSecret(secrets(
-                secret("argocd-webhook-creds-secret", "webhook", "webhook.github.secret", ""))));
-        assertEquals(Optional.empty(), EksArgoCdEmulation.pickWebhookSecret(secrets(
-                secret("argocd-webhook-creds-secret", "webhook", "another.key", "value"))));
+    void thereIsNoSecretWhileNoneExistsOrArgoCdsOwnHoldsNoWebhookKey() {
+        MovableClock clock = new MovableClock();
+        FakeKubectl kubectl = new FakeKubectl(clock);
+        kubectl.answer = command -> command.contains("argocd-secret")
+                ? ok(secret("argocd-secret", null, "admin.password", "x")) : ok("");
+
+        assertEquals(Optional.empty(), emulation(kubectl).webhookSecret(cluster(), "argocd"));
     }
 
     @Test
-    void theSecretIsReadAgainOnceItsShortCacheHasExpired() {
+    void aWebhookSecretThatHoldsNoUsableValueFailsClosed() {
+        for (String broken : new String[]{
+                secret(NAMED, "webhook", "webhook.github.secret", ""),
+                secret(NAMED, "webhook", "another.key", "value"),
+                "{\"metadata\":{\"name\":\"" + NAMED + "\"},\"data\":{\"webhook.github.secret\":\"***\"}}"}) {
+            MovableClock clock = new MovableClock();
+            FakeKubectl kubectl = new FakeKubectl(clock);
+            kubectl.answer = command -> ok(broken);
+
+            assertThrows(IllegalStateException.class, () -> emulation(kubectl).webhookSecret(cluster(), "argocd"),
+                    broken);
+        }
+    }
+
+    @Test
+    void anEmptyValueInArgoCdsOwnSecretFailsClosedToo() {
+        MovableClock clock = new MovableClock();
+        FakeKubectl kubectl = new FakeKubectl(clock);
+        kubectl.answer = command -> command.contains("argocd-secret")
+                ? ok(secret("argocd-secret", null, "webhook.github.secret", "")) : ok("");
+
+        assertThrows(IllegalStateException.class, () -> emulation(kubectl).webhookSecret(cluster(), "argocd"));
+    }
+
+    @Test
+    void theSecretIsReadAgainOnceItsShortCacheHasExpiredOrWasForgotten() {
         MovableClock clock = new MovableClock();
         FakeKubectl kubectl = new FakeKubectl(clock);
         EksArgoCdEmulation emulation = emulation(kubectl);
-        kubectl.answer = command -> ok(secrets());
+        kubectl.answer = command -> ok("");
         assertEquals(Optional.empty(), emulation.webhookSecret(cluster(), "argocd"));
+        int reads = kubectl.commands.size();
 
-        kubectl.answer = command -> ok(secrets(
-                secret("argocd-webhook-creds-secret", "webhook", "webhook.github.secret", "synced")));
+        kubectl.answer = command -> ok(secret(NAMED, "webhook", "webhook.github.secret", "synced"));
         clock.advance(Duration.ofSeconds(1));
         assertEquals(Optional.empty(), emulation.webhookSecret(cluster(), "argocd"));
-        assertEquals(1, kubectl.commands.size());
+        assertEquals(reads, kubectl.commands.size());
+
+        emulation.forget(cluster(), "argocd");
+        assertEquals(Optional.of("synced"), emulation.webhookSecret(cluster(), "argocd"));
 
         clock.advance(Duration.ofSeconds(5));
-        assertEquals(Optional.of("synced"), emulation.webhookSecret(cluster(), "argocd"));
-        assertEquals(2, kubectl.commands.size());
+        kubectl.answer = command -> ok(secret(NAMED, "webhook", "webhook.github.secret", "rotated"));
+        assertEquals(Optional.of("rotated"), emulation.webhookSecret(cluster(), "argocd"));
     }
 
     @Test

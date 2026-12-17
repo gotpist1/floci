@@ -2271,6 +2271,9 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
             if (addons != null) {
                 addons.deleteClusterAddons(cluster);
             }
+            if (capabilities != null) {
+                capabilities.deleteClusterCapabilities(cluster);
+            }
             String deletedPrefix = deletedFargatePrefix(cluster);
             deletedFargateArns.keys().stream().filter(key -> key.startsWith(deletedPrefix))
                     .toList().forEach(deletedFargateArns::delete);

@@ -22,7 +22,6 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /**
  * The EKS Capabilities API over HTTP, with an ARGOCD capability as {@code aws_eks_capability} drives it: create,
@@ -126,6 +125,46 @@ class EksCapabilityIntegrationTest {
     }
 
     @Test
+    void ackConfigurationAndArgoCdEndpointPrefixRoundTrip() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        String cluster = "capack-" + suffix;
+        String role = "capability-role-" + suffix;
+        String roleArn = "arn:aws:iam::" + ACCOUNT + ":role/" + role;
+        createRole(role);
+        createCluster(cluster, roleArn);
+        String base = "/clusters/" + cluster + "/capabilities";
+        try {
+            eks().body(Map.of("capabilityName", "ack", "type", "ACK", "roleArn", roleArn,
+                            "deletePropagationPolicy", "RETAIN",
+                            "configuration", Map.of("ack", Map.of("enableCrossNamespace", true,
+                                    "disabledServices", List.of("s3")))))
+                    .post(base).then().statusCode(200);
+            awaitActive(base + "/ack");
+            eks().body(Map.of("configuration", Map.of("ack", Map.of("disabledServices", List.of("ec2", "iam")))))
+                    .post(base + "/ack").then().statusCode(200).body("update.status", equalTo("Successful"));
+            eks().get(base + "/ack").then().statusCode(200)
+                    .body("capability.configuration.ack.enableCrossNamespace", equalTo(true))
+                    .body("capability.configuration.ack.disabledServices", equalTo(List.of("ec2", "iam")))
+                    .body("capability.configuration.argoCd", equalTo(null));
+
+            eks().body(Map.of("capabilityName", "argocd", "type", "ARGOCD", "roleArn", roleArn,
+                            "deletePropagationPolicy", "RETAIN",
+                            "configuration", Map.of("argoCd", Map.of("endpointPrefix", "team-a",
+                                    "awsIdc", Map.of("idcInstanceArn", IDC_ARN)))))
+                    .post(base).then().statusCode(200);
+            awaitActive(base + "/argocd");
+            eks().get(base + "/argocd").then().statusCode(200)
+                    .body("capability.configuration.argoCd.endpointPrefix", equalTo("team-a"));
+        } finally {
+            eks().delete(base + "/ack");
+            eks().delete(base + "/argocd");
+            eks().delete("/clusters/" + cluster).then().statusCode(200);
+            given().header("Authorization", auth("iam")).contentType("application/x-www-form-urlencoded")
+                    .formParam("Action", "DeleteRole").formParam("RoleName", role).post("/");
+        }
+    }
+
+    @Test
     void createRefusesWhatTheModelRefuses() {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         String cluster = "capv-" + suffix;
@@ -179,13 +218,12 @@ class EksCapabilityIntegrationTest {
         return URI.create(serverUrl).getPath() + "/api/webhook";
     }
 
-    /** Polls DescribeCapability as Terraform does; returns the {@code serverUrl} once the capability is ACTIVE. */
+    /** Polls DescribeCapability as Terraform does; returns the {@code serverUrl}, if it has one, once the capability is ACTIVE. */
     private static String awaitActive(String path) throws InterruptedException {
         for (int attempt = 0; attempt < 100; attempt++) {
             ExtractableResponse<Response> response = eks().get(path).then().statusCode(200).extract();
             if ("ACTIVE".equals(response.path("capability.status"))) {
                 String serverUrl = response.path("capability.configuration.argoCd.serverUrl");
-                assertNotNull(serverUrl);
                 return serverUrl;
             }
             assertEquals("CREATING", response.path("capability.status"));

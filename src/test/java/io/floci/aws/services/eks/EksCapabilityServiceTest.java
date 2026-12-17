@@ -167,7 +167,8 @@ class EksCapabilityServiceTest {
         fixture.runPending();
 
         assertEquals("ACK", ack.type());
-        assertNull(ack.configuration());
+        assertEquals(new CapabilityConfiguration.Ack(false, List.of()), ack.configuration().ack());
+        assertNull(kro.configuration());
         assertEquals("ACTIVE", fixture.service.describe(fixture.cluster, "ack").status());
         assertEquals("ACTIVE", fixture.service.describe(fixture.cluster, "kro").status());
         assertTrue(kro.arn().contains(":capability/test-cluster/kro/kro/"));
@@ -595,6 +596,151 @@ class EksCapabilityServiceTest {
         assertEquals("CREATING", fixture.service.describe(fixture.cluster, "argocd").status());
     }
 
+    @Test
+    void anAckConfigurationRoundTripsAndUpdatesAsTheModelSays() {
+        Fixture fixture = fixture();
+        fixture.service.create(fixture.cluster, request("ack", "ACK", new CapabilityConfiguration(null,
+                new CapabilityConfiguration.Ack(true, List.of("s3", "iam")))));
+        fixture.runPending();
+
+        assertEquals(new CapabilityConfiguration.Ack(true, List.of("s3", "iam")),
+                fixture.service.describe(fixture.cluster, "ack").configuration().ack());
+
+        Update left = fixture.service.update(fixture.cluster, "ack", ackUpdate(new CapabilityConfiguration.Ack(
+                false, null)));
+        assertEquals(new CapabilityConfiguration.Ack(false, List.of("s3", "iam")),
+                fixture.service.describe(fixture.cluster, "ack").configuration().ack());
+        assertEquals("EnableCrossNamespace", left.params().get(0).type());
+
+        fixture.service.update(fixture.cluster, "ack", ackUpdate(new CapabilityConfiguration.Ack(null, List.of("ec2"))));
+        assertEquals(new CapabilityConfiguration.Ack(false, List.of("ec2")),
+                fixture.service.describe(fixture.cluster, "ack").configuration().ack());
+        fixture.service.update(fixture.cluster, "ack", ackUpdate(new CapabilityConfiguration.Ack(null, List.of())));
+        assertEquals(List.of(), fixture.service.describe(fixture.cluster, "ack").configuration().ack()
+                .disabledServices());
+    }
+
+    @Test
+    void ackConfigurationIsCheckedAndOnlyForAckCapabilities() {
+        Fixture fixture = fixture();
+
+        assertInvalid(fixture, request("c", "ACK", new CapabilityConfiguration(null,
+                new CapabilityConfiguration.Ack(null, List.of("S3")))), "must match ^[a-z][a-z0-9]*$");
+        assertInvalid(fixture, request("c", "KRO", new CapabilityConfiguration(null,
+                new CapabilityConfiguration.Ack(true, null))), "only valid for an ACK capability");
+        fixture.service.create(fixture.cluster, argoCdRequest("argocd"));
+        fixture.runPending();
+        assertEquals("InvalidParameterException", assertThrows(AwsException.class, () -> fixture.service.update(
+                fixture.cluster, "argocd", ackUpdate(new CapabilityConfiguration.Ack(true, null)))).getErrorCode());
+    }
+
+    @Test
+    void theArgoCdEndpointPrefixRoundTripsAndIsChecked() {
+        Fixture fixture = fixture();
+        assertInvalid(fixture, request("c", "ARGOCD", withPrefix("Bad_Prefix")), "endpointPrefix must match");
+        assertInvalid(fixture, request("c", "ARGOCD", withPrefix("-lead")), "endpointPrefix must match");
+        assertInvalid(fixture, request("c", "ARGOCD", withPrefix("a".repeat(51))), "at most 50");
+
+        fixture.service.create(fixture.cluster, request("argocd", "ARGOCD", withPrefix("team-a1")));
+        fixture.runPending();
+
+        assertEquals("team-a1", fixture.service.describe(fixture.cluster, "argocd").configuration().argoCd()
+                .endpointPrefix());
+        fixture.service.update(fixture.cluster, "argocd", new UpdateCapabilityRequest(null, null, null, "RETAIN"));
+        assertEquals("team-a1", fixture.service.describe(fixture.cluster, "argocd").configuration().argoCd()
+                .endpointPrefix());
+    }
+
+    @Test
+    void deletingACapabilityDropsItsUpdatesAndForgetsItsSecret() {
+        Fixture fixture = fixture();
+        fixture.service.create(fixture.cluster, argoCdRequest("argocd"));
+        fixture.runPending();
+        Update update = fixture.service.update(fixture.cluster, "argocd",
+                new UpdateCapabilityRequest(null, null, null, "RETAIN"));
+
+        fixture.service.delete(fixture.cluster, "argocd");
+        fixture.service.create(fixture.cluster, argoCdRequest("argocd"));
+        fixture.runPending();
+
+        assertEquals(List.of(), fixture.service.listUpdateIds(fixture.cluster, "argocd", null, null).items());
+        assertEquals(404, assertThrows(AwsException.class,
+                () -> fixture.service.describeUpdate(fixture.cluster, update.id(), "argocd")).getHttpStatus());
+        verify(fixture.argoCd).forget(fixture.cluster, "argocd");
+    }
+
+    @Test
+    void deletingAClusterForgetsTheSecretOfItsArgoCdCapability() {
+        Fixture fixture = fixture();
+        fixture.service.create(fixture.cluster, argoCdRequest("argocd"));
+
+        fixture.service.deleteClusterCapabilities(fixture.cluster);
+
+        verify(fixture.argoCd).forget(fixture.cluster, "argocd");
+    }
+
+    @Test
+    void aCapabilityIsHeldOnlyByTheClusterItWasMadeOn() {
+        Fixture fixture = fixture();
+        fixture.service.create(fixture.cluster, argoCdRequest("argocd"));
+        String id = argoCdId(fixture);
+        Cluster recreated = cluster("test-cluster");
+        recreated.setCreatedAt(Instant.parse("2026-12-02T12:00:00Z"));
+
+        assertTrue(fixture.service.heldBy(fixture.cluster, id));
+        assertFalse(fixture.service.heldBy(recreated, id));
+        assertFalse(fixture.service.heldBy(fixture.cluster, "other-id"));
+    }
+
+    @Test
+    void aStorageFailureWhileFinishingLeavesTheCapabilityCreateFailed() {
+        InMemoryStorage<String, EksCapabilityService.StoredCapability> flaky = new InMemoryStorage<>() {
+            private int puts;
+
+            @Override
+            public void put(String key, EksCapabilityService.StoredCapability value) {
+                if (puts++ == 1) {
+                    throw new IllegalStateException("disk full");
+                }
+                super.put(key, value);
+            }
+        };
+        Fixture fixture = fixture(flaky);
+        fixture.service.create(fixture.cluster, argoCdRequest("argocd"));
+
+        fixture.runPending();
+
+        Capability described = fixture.service.describe(fixture.cluster, "argocd");
+        assertEquals("CREATE_FAILED", described.status());
+        assertTrue(described.health().issues().get(0).message().contains("disk full"));
+    }
+
+    @Test
+    void restoreTriesACreateFailedCapabilityAgain() {
+        Fixture fixture = fixture();
+        doThrow(new IllegalStateException("unreachable")).doNothing().when(fixture.argoCd)
+                .install(fixture.cluster, "argocd");
+        fixture.service.create(fixture.cluster, argoCdRequest("argocd"));
+        fixture.runPending();
+        assertEquals("CREATE_FAILED", fixture.service.describe(fixture.cluster, "argocd").status());
+
+        fixture.service.restore((account, region, name) -> Optional.of(fixture.cluster));
+        fixture.runPending();
+
+        Capability described = fixture.service.describe(fixture.cluster, "argocd");
+        assertEquals("ACTIVE", described.status());
+        assertEquals(List.of(), described.health().issues());
+    }
+
+    private static UpdateCapabilityRequest ackUpdate(CapabilityConfiguration.Ack ack) {
+        return new UpdateCapabilityRequest(null, new UpdateCapabilityRequest.Configuration(null, ack), null, null);
+    }
+
+    private static CapabilityConfiguration withPrefix(String prefix) {
+        return new CapabilityConfiguration(new CapabilityConfiguration.ArgoCd(null,
+                new CapabilityConfiguration.AwsIdc(IDC, null, null), null, null, null, prefix));
+    }
+
     private static String argoCdId(Fixture fixture) {
         String arn = fixture.service.describe(fixture.cluster, "argocd").arn();
         return arn.substring(arn.lastIndexOf('/') + 1);
@@ -649,6 +795,10 @@ class EksCapabilityServiceTest {
     }
 
     private static Fixture fixture() {
+        return fixture(new InMemoryStorage<>());
+    }
+
+    private static Fixture fixture(InMemoryStorage<String, EksCapabilityService.StoredCapability> capabilities) {
         IamService iam = mock(IamService.class);
         IamRole role = new IamRole("AROA-argocd", "AmazonEKSCapabilityArgoCDRole", "/", ROLE, "{}");
         when(iam.findRole(ACCOUNT, "AmazonEKSCapabilityArgoCDRole")).thenReturn(Optional.of(role));
@@ -656,7 +806,7 @@ class EksCapabilityServiceTest {
         when(argoCd.hasKubernetes(any())).thenReturn(true);
         List<Runnable> pending = new ArrayList<>();
         Executor queued = pending::add;
-        EksCapabilityService service = new EksCapabilityService(new InMemoryStorage<>(), new InMemoryStorage<>(),
+        EksCapabilityService service = new EksCapabilityService(capabilities, new InMemoryStorage<>(),
                 new InMemoryStorage<>(), iam, argoCd, () -> BASE_URL, queued);
         return new Fixture(cluster("test-cluster"), iam, argoCd, service, pending);
     }

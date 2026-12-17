@@ -51,11 +51,9 @@ final class EksArgoCdWebhook {
      *                  while there is none, which accepts an unsigned delivery
      */
     static Outcome handle(String event, String signature, byte[] body, Supplier<Optional<String>> secret) {
-        if (event == null || event.isEmpty()) {
-            return Outcome.refused("missing X-GitHub-Event Header");
-        }
-        if (!EVENTS.contains(event)) {
-            return Outcome.refused("event not defined to be parsed");
+        Optional<Outcome> refused = checkEvent(event);
+        if (refused.isPresent()) {
+            return refused.get();
         }
         Optional<String> shared = secret.get();
         if (shared.isPresent()) {
@@ -72,6 +70,15 @@ final class EksArgoCdWebhook {
             return Outcome.refused("error parsing payload");
         }
         return Outcome.accepted();
+    }
+
+    /** The refusal of an event header ArgoCD would not parse, so a caller can refuse before it reads the body. */
+    static Optional<Outcome> checkEvent(String event) {
+        if (event == null || event.isEmpty()) {
+            return Optional.of(Outcome.refused("missing X-GitHub-Event Header"));
+        }
+        return EVENTS.contains(event) ? Optional.empty()
+                : Optional.of(Outcome.refused("event not defined to be parsed"));
     }
 
     /** Whether {@code header} is {@code sha256=<hex>} of the HMAC-SHA256 of {@code body} under {@code secret}. */

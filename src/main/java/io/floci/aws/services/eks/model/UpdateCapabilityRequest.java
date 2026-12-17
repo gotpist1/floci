@@ -16,7 +16,12 @@ public record UpdateCapabilityRequest(
 
     @RegisterForReflection
     @JsonIgnoreProperties(ignoreUnknown = true)
-    public record Configuration(ArgoCd argoCd) {}
+    public record Configuration(ArgoCd argoCd, CapabilityConfiguration.Ack ack) {
+
+        public Configuration(ArgoCd argoCd) {
+            this(argoCd, null);
+        }
+    }
 
     @RegisterForReflection
     @JsonIgnoreProperties(ignoreUnknown = true)

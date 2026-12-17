@@ -14,7 +14,11 @@ import java.util.List;
 @RegisterForReflection
 @JsonIgnoreProperties(ignoreUnknown = true)
 @JsonInclude(JsonInclude.Include.NON_NULL)
-public record CapabilityConfiguration(ArgoCd argoCd) {
+public record CapabilityConfiguration(ArgoCd argoCd, Ack ack) {
+
+    public CapabilityConfiguration(ArgoCd argoCd) {
+        this(argoCd, null);
+    }
 
     @RegisterForReflection
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -24,8 +28,20 @@ public record CapabilityConfiguration(ArgoCd argoCd) {
             AwsIdc awsIdc,
             List<RoleMapping> rbacRoleMappings,
             NetworkAccess networkAccess,
-            String serverUrl
-    ) {}
+            String serverUrl,
+            String endpointPrefix
+    ) {
+
+        public ArgoCd(String namespace, AwsIdc awsIdc, List<RoleMapping> rbacRoleMappings,
+                      NetworkAccess networkAccess, String serverUrl) {
+            this(namespace, awsIdc, rbacRoleMappings, networkAccess, serverUrl, null);
+        }
+    }
+
+    @RegisterForReflection
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record Ack(Boolean enableCrossNamespace, List<String> disabledServices) {}
 
     @RegisterForReflection
     @JsonIgnoreProperties(ignoreUnknown = true)

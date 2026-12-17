@@ -236,12 +236,15 @@ enums and the update shapes follow botocore's EKS model. `UpdateCapability` is a
 `/clusters/{name}/capabilities/{capabilityName}`, as the model has it.
 
 - **Types**: `ARGOCD`, `ACK` and `KRO`. An `ACK` or `KRO` capability is a record that turns `ACTIVE` and does
-  nothing: no controller runs and no CRD is installed.
+  nothing: no controller runs and no CRD is installed. An `ACK` capability stores and returns `configuration.ack`
+  (`enableCrossNamespace`, `false` unless given, and `disabledServices`, which an update replaces) without acting on it.
 - **Status**: `CreateCapability` answers `CREATING`; the capability turns `ACTIVE` once its cluster side is in place
   (at once for `ACK` and `KRO`, and for any capability on a cluster in EKS mock mode), or `CREATE_FAILED` with a
-  `ClusterUnreachable` health issue when the cluster did not take it. `UpdateCapability` applies at once, leaves the
+  `ClusterUnreachable` health issue when the cluster did not take it, or when its outcome could not be recorded. A
+  capability left `CREATING` or `CREATE_FAILED` by a restart is tried again when Floci starts. `UpdateCapability` applies at once, leaves the
   capability `ACTIVE` and answers an `Update` of type `CapabilityUpdate` that is already `Successful`, which
-  `DescribeUpdate` and `ListUpdates` find with `capabilityName`. `DeleteCapability` answers the capability as
+  `DescribeUpdate` and `ListUpdates` find with `capabilityName`. An `UpdateCapability` with an empty body is
+  accepted and recorded as an update that changes nothing, and its `clientRequestToken` is not used to deduplicate it. `DeleteCapability` answers the capability as
   `DELETING` and removes it, so a waiter for its deletion sees `ResourceNotFoundException` at once. `DEGRADED` and
   `DELETE_FAILED` are never reported.
 - **ARN and version**: `arn:<partition>:eks:<region>:<account>:capability/<cluster>/<type>/<name>/<uuid>`. The
@@ -249,7 +252,8 @@ enums and the update shapes follow botocore's EKS model. `UpdateCapability` is a
 - **Validation**: the cluster must be `ACTIVE`; `capabilityName` is unique in a cluster whatever its case
   (`ResourceInUseException`); `type`, `roleArn` and `deletePropagationPolicy` are required, the role must exist in IAM,
   and `RETAIN` is the only policy. An `ARGOCD` capability needs `configuration.argoCd.awsIdc.idcInstanceArn` (an IAM
-  Identity Center instance ARN), takes `namespace` (default `argocd`), `rbacRoleMappings` (`ADMIN`, `EDITOR` or
+  Identity Center instance ARN), takes `namespace` (default `argocd`), `endpointPrefix` (stored and returned; the `serverUrl` host does not use it),
+  `rbacRoleMappings` (`ADMIN`, `EDITOR` or
   `VIEWER` for `SSO_USER` or `SSO_GROUP` identities) and `networkAccess.vpceIds`; a cluster holds one `ARGOCD`
   capability (`ResourceLimitExceededException` for a second, which is Floci's rule, not one read from AWS).
   `clientRequestToken` makes a repeated `CreateCapability` return the first capability.
@@ -281,14 +285,16 @@ Floci runs no ArgoCD: no application controller, no repo server, no API server, 
    `sha256=<hex>` is not the HMAC-SHA256 of the raw body under the secret, is a `400` reading
    `Webhook processing failed: HMAC verification failed`, and a correctly signed one is an empty `200`. The signature
    is compared in constant time. Before a secret exists an unsigned delivery is accepted, as ArgoCD accepts one it
-   has no secret for. A body that is not JSON is a `400`. The delivery is then dropped: nothing refreshes. The route
-   needs no AWS credentials.
+   has no secret for. The body must be JSON: a form-encoded GitHub delivery (`application/x-www-form-urlencoded`) is a
+   `400`, and a body over 25 MB a `413`. The event header is checked before the body is read. The delivery is then
+   dropped: nothing refreshes. The route needs no AWS credentials.
 
    The secret is read from the cluster on each delivery (a read made in the last three seconds is reused), since it
-   is synced into the cluster after the capability exists. It is the `webhook.github.secret` key of the secret
-   labelled `argocd.argoproj.io/secret-type: webhook` in the capability's namespace, or named
-   `argocd-webhook-creds-secret` (what EKS fixes for the capability), else of ArgoCD's own `argocd-secret`. When the
-   cluster cannot be asked the delivery is a `503`, neither accepted nor refused. On a cluster with no k3s container
+   is synced into the cluster after the capability exists. It is the `webhook.github.secret` key of the secret named
+   `argocd-webhook-creds-secret` in the capability's namespace (what EKS fixes for the capability), else of one
+   labelled `argocd.argoproj.io/secret-type: webhook`, else of ArgoCD's own `argocd-secret`; the secrets are read by
+   name or label, never by listing the namespace. When the cluster cannot be asked, or such a secret exists but its
+   key is missing, empty or not base64, the delivery is a `503`, neither accepted nor refused. On a cluster with no k3s container
    (mock mode) there is never a secret.
 
    Only GitHub's events are parsed: ArgoCD's GitLab, Bitbucket and Gogs payloads, and its ApplicationSet webhook
