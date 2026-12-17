@@ -3216,6 +3216,53 @@ class EksClusterManagerTest {
             assertFalse(script.contains("169.254.169.254"), "pod identity forwarding must not route IMDS traffic");
         }
 
+        private Cluster autoModeCluster() {
+            Cluster cluster = cluster();
+            cluster.setContainerId("cid-1");
+            cluster.setComputeConfig(new ComputeConfig(true, List.of("system"), null));
+            return cluster;
+        }
+
+        /** EKS Auto Mode has the agent built in: its node forwards from the first start, with no add-on. */
+        @Test
+        void forwardsOnAnAutoModeNodeWithoutTheAddon() {
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+
+            manager.configurePodIdentityForward(autoModeCluster(), "cid-1");
+
+            assertEquals(1, capturedCmds.size());
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "floci-host", 4566),
+                    capturedCmds.get(0));
+        }
+
+        @Test
+        void anAddonCreatedOrDeletedOnAnAutoModeClusterLeavesTheForward() {
+            Cluster cluster = autoModeCluster();
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(true, false);
+
+            manager.podIdentityAgentChanged(cluster);
+            manager.podIdentityAgentChanged(cluster);
+
+            assertEquals(2, capturedCmds.size());
+            for (String[] command : capturedCmds) {
+                assertArrayEquals(EksPodNetworkRouting.buildPodIdentityForwardCommand(null, "floci-host", 4566),
+                        command);
+            }
+        }
+
+        @Test
+        void turningAutoModeComputeOffRemovesTheForwardOfAClusterWithoutTheAddon() {
+            Cluster cluster = autoModeCluster();
+            when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+            manager.podIdentityAgentChanged(cluster);
+
+            cluster.setComputeConfig(new ComputeConfig(false, List.of(), null));
+            manager.podIdentityAgentChanged(cluster);
+
+            assertEquals(2, capturedCmds.size());
+            assertArrayEquals(EksPodNetworkRouting.buildPodIdentityRemoveCommand(), capturedCmds.get(1));
+        }
+
         @Test
         void forwardsTheClustersOwnPodNetwork() {
             Cluster cluster = cluster();

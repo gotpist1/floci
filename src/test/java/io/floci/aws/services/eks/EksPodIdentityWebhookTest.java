@@ -2,6 +2,7 @@ package io.floci.aws.services.eks;
 
 import io.floci.aws.core.common.JacksonConfig;
 import io.floci.aws.services.eks.model.Cluster;
+import io.floci.aws.services.eks.model.ComputeConfig;
 import io.floci.aws.services.eks.model.PodIdentityAssociationSummary;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -190,6 +191,39 @@ class EksPodIdentityWebhookTest {
         assertEquals(Boolean.TRUE, response(review).get("allowed"));
         assertNull(patchOf(review));
         Mockito.verifyNoInteractions(associations);
+    }
+
+    private void useClusterWithCompute(Boolean computeEnabled) {
+        Cluster cluster = new Cluster();
+        cluster.setName(CLUSTER_NAME);
+        if (computeEnabled != null) {
+            cluster.setComputeConfig(new ComputeConfig(computeEnabled, List.of("system"), null));
+        }
+        when(eks.findPreRegionalCluster(ACCOUNT_ID, CLUSTER_NAME)).thenReturn(Optional.of(cluster));
+    }
+
+    /** EKS Auto Mode has the agent built in, so its pods are mutated with no add-on installed. */
+    @Test
+    void autoModeClusterIsPatchedWithoutThePodIdentityAgentAddon() throws Exception {
+        useClusterWithCompute(true);
+        when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+
+        Map<String, Object> review = webhook.review(CLUSTER_NAME, ACCOUNT_ID,
+                admissionReview(pod("checkout", List.of(Map.of("name", "app")))));
+
+        assertEquals(Boolean.TRUE, response(review).get("allowed"));
+        assertEquals(3, patchOf(review).size());
+    }
+
+    @Test
+    void clusterWithAutoModeComputeOffAndNoAddonIsNotPatched() throws Exception {
+        useClusterWithCompute(false);
+        when(addons.isInstalled(any(), eq(EksPodIdentityWebhook.POD_IDENTITY_ADDON))).thenReturn(false);
+
+        Map<String, Object> review = webhook.review(CLUSTER_NAME, ACCOUNT_ID,
+                admissionReview(pod("checkout", List.of(Map.of("name", "app")))));
+
+        assertNull(patchOf(review));
     }
 
     /** The account is in the webhook URL because the API server calls Floci with no credentials. */

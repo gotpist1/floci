@@ -138,7 +138,7 @@ Floci supports the EKS Pod Identity association management plane. You can map a 
 
 Floci registers a `MutatingWebhookConfiguration` in every real-mode cluster, scoped to pod `CREATE`. When a pod is created, Floci looks up an association matching the pod's namespace and its `spec.serviceAccountName`. A pod that matches nothing is admitted unchanged.
 
-Injection happens only when the `eks-pod-identity-agent` addon is installed on the cluster, which is what real EKS requires too. Install it with `CreateAddon` before expecting pods to be mutated.
+Injection happens only when the cluster has the Pod Identity Agent: while the `eks-pod-identity-agent` addon is installed, which is what real EKS requires too, or while EKS Auto Mode compute is on (`computeConfig.enabled`), which has the agent built in and needs no addon. On any other cluster, install the addon with `CreateAddon` before expecting pods to be mutated.
 
 A matching pod is patched exactly the way real EKS patches it. Every init container and container gets:
 
@@ -173,13 +173,14 @@ The volume is a projected service account token with path `token`, audience `sts
 
 ### Credential endpoint
 
-On EKS the Pod Identity Agent answers on `169.254.170.23:80` on every node while the `eks-pod-identity-agent` add-on is installed. Floci makes that address answer in the cluster container while the add-on is stored, with NAT rules that send requests for it straight to Floci's credentials endpoint (`GET /v1/credentials`), so nothing is installed or run in the node. A `PREROUTING` rule takes the pod network's requests (the cluster's pod CIDR) and an `OUTPUT` rule the node's own, which is where `hostNetwork` pods' come from. The node's masquerade rule (flannel's) carries the answers back. Workloads reach this endpoint using the injected `AWS_CONTAINER_CREDENTIALS_FULL_URI` environment variable, passing their projected token in the `Authorization` header (`Authorization: <token>` or `Authorization: Bearer <token>`).
+On EKS the Pod Identity Agent answers on `169.254.170.23:80` on every node while the `eks-pod-identity-agent` add-on is installed, and on every node of an EKS Auto Mode cluster, which has the agent built in. Floci makes that address answer in the cluster container while the add-on is stored or Auto Mode compute is on, with NAT rules that send requests for it straight to Floci's credentials endpoint (`GET /v1/credentials`), so nothing is installed or run in the node. A `PREROUTING` rule takes the pod network's requests (the cluster's pod CIDR) and an `OUTPUT` rule the node's own, which is where `hostNetwork` pods' come from. The node's masquerade rule (flannel's) carries the answers back. Workloads reach this endpoint using the injected `AWS_CONTAINER_CREDENTIALS_FULL_URI` environment variable, passing their projected token in the `Authorization` header (`Authorization: <token>` or `Authorization: Bearer <token>`).
 
-The rules follow the add-on:
+The rules follow the add-on, or Auto Mode compute:
 
 - `CreateAddon` for `eks-pod-identity-agent` adds them, replacing any an earlier Floci left for the address.
 - `DeleteAddon` removes them. With `preserve=true` they stay, since EKS leaves the agent running on the cluster then.
-- When the cluster container starts or a Floci restart adopts it, Floci adds them while the add-on is stored and otherwise removes any it finds. So after a `DeleteAddon` with `preserve=true`, the address answers only until the next restart.
+- On a cluster with Auto Mode compute on they are there from the node's first start, whatever the add-on does: `CreateAddon` and `DeleteAddon` leave them, and `UpdateClusterConfig` turning compute off removes them unless the add-on is stored (turning it on adds them).
+- When the cluster container starts or a Floci restart adopts it, Floci adds them while the add-on is stored or Auto Mode compute is on, and otherwise removes any it finds. So after a `DeleteAddon` with `preserve=true`, the address answers only until the next restart.
 
 Each of these also retires the `socat` relay an older Floci ran for the address in the node, with its loopback address and its rule in the `FLOCI-LINK-LOCAL` chain, so the relay can't answer once the rules are removed.
 
@@ -215,7 +216,7 @@ Floci supports the EKS cluster addon management plane for AWS SDKs and Terraform
 - **Updating**: `UpdateAddon` updates the addon version, configuration values, service account role ARN, or resolve-conflicts strategy. It returns an `Update` tracking object and updates the addon metadata.
 - **Update tracking**: `DescribeUpdate` describes the status of an addon update (such as an in-place addon version update queried by Terraform).
 - **Deletion**: `DeleteAddon` marks the addon as `DELETING` and removes it from the cluster. Deleting a cluster automatically cleans up all associated addons.
-- **Pod Identity Agent**: while `eks-pod-identity-agent` is installed, `169.254.170.23:80` answers in the cluster container, as described under [Credential endpoint](#credential-endpoint).
+- **Pod Identity Agent**: while `eks-pod-identity-agent` is installed, or Auto Mode compute is on, `169.254.170.23:80` answers in the cluster container, as described under [Credential endpoint](#credential-endpoint).
 - **Supported versions**: `DescribeAddonVersions` queries the addon version catalog with optional filtering by `addonName` and `kubernetesVersion`, supporting pagination. As in AWS, a `kubernetesVersion` filter also limits each version's `compatibilities` to that Kubernetes version. The catalog in `src/main/resources/eks/addon-versions.json` holds the parts of AWS's `DescribeAddonVersions` answer that Floci serves, for every Kubernetes version Floci can run; `make eks-addons-sync` regenerates it from `DescribeAddonVersions` with any AWS account's credentials.
 
 ### Metadata recording only

@@ -1462,6 +1462,8 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
                 clusterManager.applyCompute(updated.getContainerId(), updated);
                 // Auto Mode's nodes may now run the pods the node ran, or no longer.
                 clusterManager.applyControlPlaneTaint(updated, updated.getContainerId());
+                // Auto Mode has the Pod Identity agent built in, so compute on or off moves the node's forward.
+                clusterManager.podIdentityAgentChanged(updated);
             }
         }
         if ((nextAutoMode != null && nextAutoMode.computeOn()) || requestedMode != null) {

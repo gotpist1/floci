@@ -40,7 +40,8 @@ import java.util.function.Supplier;
  * makes both mutations: EKS Pod Identity's and IAM roles for service accounts'.
  *
  * <p>Real EKS mutates a pod at admission when its service account has a pod identity association
- * and the {@code eks-pod-identity-agent} addon is installed. The mutation projects a service
+ * and the cluster has the agent: the {@code eks-pod-identity-agent} addon is installed, or EKS Auto Mode compute is
+ * on. The mutation projects a service
  * account token with the pod identity audience and sets the two container credentials environment
  * variables the AWS SDKs read, so the SDK credential chain reaches the container credentials
  * provider instead of falling through. Floci reproduces exactly that mutation, and also points the
@@ -470,12 +471,22 @@ public class EksPodIdentityWebhook {
         return null;
     }
 
+    /**
+     * Whether the cluster has the Pod Identity agent: EKS Auto Mode has it built in, any other cluster while the
+     * {@code eks-pod-identity-agent} add-on is installed. {@link EksClusterManager} forwards the agent's address on
+     * the same rule.
+     */
+    static boolean hasPodIdentityAgent(Cluster cluster, EksAddonService addons) {
+        return EksClusterManager.computeOn(cluster)
+                || (addons != null && addons.isInstalled(cluster, POD_IDENTITY_ADDON));
+    }
+
     private boolean podIdentityAgentInstalled(Cluster cluster) {
-        if (addons.isInstalled(cluster, POD_IDENTITY_ADDON)) {
+        if (hasPodIdentityAgent(cluster, addons)) {
             return true;
         }
-        LOG.debugv("EKS pod-identity-webhook: cluster {0} has no {1} addon, admitting pods unchanged",
-                cluster.getName(), POD_IDENTITY_ADDON);
+        LOG.debugv("EKS pod-identity-webhook: cluster {0} has no {1} addon and no Auto Mode compute, admitting pods "
+                + "unchanged", cluster.getName(), POD_IDENTITY_ADDON);
         return false;
     }
 

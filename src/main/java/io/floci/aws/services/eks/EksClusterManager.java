@@ -4070,8 +4070,8 @@ public class EksClusterManager
 
     /**
      * Makes the EKS Pod Identity address, {@code 169.254.170.23:80}, answer in the node while the
-     * {@code eks-pod-identity-agent} add-on is stored, as the agent's DaemonSet answers it on EKS
-     * while the add-on is installed, and removes the forward otherwise, including one an earlier
+     * {@code eks-pod-identity-agent} add-on is stored or EKS Auto Mode compute is on, which has the agent built in,
+     * as the agent's DaemonSet answers it on EKS while the add-on is installed, and removes the forward otherwise, including one an earlier
      * Floci left. Runs whenever the node starts or is adopted, so a restart forwards only while the
      * add-on is stored: one deleted with {@code preserve}, whose agent EKS would leave running,
      * keeps its forward until then.
@@ -4094,6 +4094,7 @@ public class EksClusterManager
      * alone.
      */
     public void podIdentityAgentChanged(Cluster cluster) {
+        // An Auto Mode cluster keeps its forward whatever its add-on does: the agent is built in.
         // A node whose API has not answered yet reads the add-on store in its guest setup instead: Terraform sends
         // this add-on seconds after CreateCluster.
         if (podIdentityForwardEnabled() && cluster.getContainerId() != null
@@ -4132,8 +4133,7 @@ public class EksClusterManager
     }
 
     private boolean podIdentityAgentInstalled(Cluster cluster) {
-        EksAddonService addons = addonService();
-        return addons != null && addons.isInstalled(cluster, EksPodIdentityWebhook.POD_IDENTITY_ADDON);
+        return EksPodIdentityWebhook.hasPodIdentityAgent(cluster, addonService());
     }
 
     private void forwardPodIdentityAddress(Cluster cluster, String containerId) {
