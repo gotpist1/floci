@@ -10,7 +10,8 @@ import org.jboss.logging.Logger;
 
 /**
  * Restarts the persisted EKS clusters once Floci is up. Creating EksService restarts them; without this hook that
- * waited for the first EKS request.
+ * waited for the first EKS request. It then brings the clusters' capabilities up again, off the hook's thread, as
+ * their clusters may still be starting.
  *
  * <p>It runs once Floci's HTTP port and IMDS server listen, because a recreated cluster's Pod Identity and IMDS
  * relays probe them before they route pod traffic there, and after the start and ready hooks, which it could
@@ -25,12 +26,15 @@ public class EksRestoreHook implements HttpStartedHook {
 
     private final EmulatorConfig config;
     private final EksService eksService;
+    private final EksCapabilityService capabilities;
     private final Ec2MetadataServerLifecycleHook metadataServer;
 
     @Inject
-    public EksRestoreHook(EmulatorConfig config, EksService eksService, Ec2MetadataServerLifecycleHook metadataServer) {
+    public EksRestoreHook(EmulatorConfig config, EksService eksService, EksCapabilityService capabilities,
+                          Ec2MetadataServerLifecycleHook metadataServer) {
         this.config = config;
         this.eksService = eksService;
+        this.capabilities = capabilities;
         this.metadataServer = metadataServer;
     }
 
@@ -52,6 +56,7 @@ public class EksRestoreHook implements HttpStartedHook {
         try {
             metadataServer.started().join();
             eksService.restorePersistedRuntime();
+            capabilities.restore(eksService::findAuthenticationCluster);
         } catch (RuntimeException e) {
             // EKS requests retry the bean's creation, as before; the rest of the emulator still starts.
             LOG.error("Failed to restore persisted EKS clusters at startup", e);

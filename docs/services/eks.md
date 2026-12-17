@@ -60,9 +60,14 @@ or list operations. Resource tags are not retained for post-deletion policy cond
 | `DescribeAddon` | Describe an addon by cluster and addon name |
 | `ListAddons` | List addon names installed in a cluster with pagination |
 | `UpdateAddon` | Update addon configuration, version, or service account role |
-| `ListUpdates` | List the ids of the updates made to a cluster or one add-on, oldest first, with pagination |
-| `DescribeUpdate` | Describe an update for an addon or a cluster's configuration |
+| `ListUpdates` | List the ids of the updates made to a cluster, one add-on or one capability (`capabilityName`), oldest first, with pagination |
+| `DescribeUpdate` | Describe an update for an addon, a capability (`capabilityName`) or a cluster's configuration |
 | `DeleteAddon` | Delete an addon from a cluster |
+| `CreateCapability` | Create an ARGOCD, ACK or KRO capability on a cluster, see [Capabilities](#capabilities) |
+| `DescribeCapability` | Describe a capability by cluster and name |
+| `ListCapabilities` | List a cluster's capabilities with pagination (`maxResults` 1-100 and `nextToken`) |
+| `UpdateCapability` | Update a capability's role, ArgoCD RBAC role mappings and network access, or delete propagation policy |
+| `DeleteCapability` | Delete a capability |
 | `DescribeAddonVersions` | Describe supported addon versions by Kubernetes version or addon name |
 | `CreateNodegroup` | Create node group metadata for a cluster |
 | `DescribeNodegroup` | Describe a node group by cluster and name |
@@ -221,6 +226,73 @@ Floci supports the EKS cluster addon management plane for AWS SDKs and Terraform
 ### Metadata recording only
 
 Addons in Floci are recorded metadata only. Creating or updating an addon does not install or reconcile Kubernetes DaemonSets, Deployments, or custom resources inside the cluster container. The one effect inside it is the Pod Identity address of `eks-pod-identity-agent`, which Floci forwards itself rather than by running the agent.
+
+## Capabilities
+
+Floci serves the EKS Capabilities API for AWS SDKs and Terraform (`aws_eks_capability`): `CreateCapability`,
+`DescribeCapability`, `ListCapabilities`, `UpdateCapability` and `DeleteCapability`, with `TagResource`,
+`UntagResource` and `ListTagsForResource` on a capability's ARN. Request and response shapes, the status and type
+enums and the update shapes follow botocore's EKS model. `UpdateCapability` is a `POST` to
+`/clusters/{name}/capabilities/{capabilityName}`, as the model has it.
+
+- **Types**: `ARGOCD`, `ACK` and `KRO`. An `ACK` or `KRO` capability is a record that turns `ACTIVE` and does
+  nothing: no controller runs and no CRD is installed.
+- **Status**: `CreateCapability` answers `CREATING`; the capability turns `ACTIVE` once its cluster side is in place
+  (at once for `ACK` and `KRO`, and for any capability on a cluster in EKS mock mode), or `CREATE_FAILED` with a
+  `ClusterUnreachable` health issue when the cluster did not take it. `UpdateCapability` applies at once, leaves the
+  capability `ACTIVE` and answers an `Update` of type `CapabilityUpdate` that is already `Successful`, which
+  `DescribeUpdate` and `ListUpdates` find with `capabilityName`. `DeleteCapability` answers the capability as
+  `DELETING` and removes it, so a waiter for its deletion sees `ResourceNotFoundException` at once. `DEGRADED` and
+  `DELETE_FAILED` are never reported.
+- **ARN and version**: `arn:<partition>:eks:<region>:<account>:capability/<cluster>/<type>/<name>/<uuid>`. The
+  `version` is a fixed placeholder per type, since no capability software runs.
+- **Validation**: the cluster must be `ACTIVE`; `capabilityName` is unique in a cluster whatever its case
+  (`ResourceInUseException`); `type`, `roleArn` and `deletePropagationPolicy` are required, the role must exist in IAM,
+  and `RETAIN` is the only policy. An `ARGOCD` capability needs `configuration.argoCd.awsIdc.idcInstanceArn` (an IAM
+  Identity Center instance ARN), takes `namespace` (default `argocd`), `rbacRoleMappings` (`ADMIN`, `EDITOR` or
+  `VIEWER` for `SSO_USER` or `SSO_GROUP` identities) and `networkAccess.vpceIds`; a cluster holds one `ARGOCD`
+  capability (`ResourceLimitExceededException` for a second, which is Floci's rule, not one read from AWS).
+  `clientRequestToken` makes a repeated `CreateCapability` return the first capability.
+- **Reported, not used**: the IAM Identity Center instance, its `idcManagedApplicationArn` (made up), the VPC endpoint
+  ids and the RBAC role mappings are stored and returned and change nothing. The capability role is checked to exist
+  and is never assumed, and its trust policy is not checked.
+- **Cluster deletion** deletes the cluster's capabilities, and what they made in a k3s cluster goes with the cluster.
+
+### The ArgoCD capability is not ArgoCD
+
+Floci runs no ArgoCD: no application controller, no repo server, no API server, no UI, no Identity Center sign-in. No
+`Application` is ever synced, refreshed or reported on. What an `ARGOCD` capability does:
+
+1. **CRDs and namespace.** On a k3s-backed cluster, creating the capability applies, through `kubectl` in the node
+   container, the capability's namespace and the `applications.argoproj.io` and `appprojects.argoproj.io` CRDs
+   (`v1alpha1`, namespaced, a schema that accepts any object, with a `status` subresource), and waits until the CRDs
+   are established before the capability turns `ACTIVE`. A chart that installs `Application` and `AppProject`
+   objects can therefore run once `DescribeCapability` reports `ACTIVE`. Nothing else of ArgoCD's CRDs, such as
+   `ApplicationSet`, is installed. The apply is repeated while Floci restores a persisted capability after a restart,
+   as the cluster may have been made anew. With `deletePropagationPolicy` `RETAIN`, the only value there is, deleting
+   the capability leaves the CRDs, the namespace and every object in them, as EKS does.
+2. **`serverUrl`.** `configuration.argoCd.serverUrl` is Floci's own externally reachable base URL, the one SQS queue
+   URLs use (`FLOCI_BASE_URL`, with `FLOCI_HOSTNAME` and `FLOCI_TLS_ENABLED` applied), plus
+   `/_floci/eks/capabilities/<capability id>`. It is not an `eks-capabilities` host name: such a name would not resolve
+   for a client outside the cluster. It is built at each read, so it follows the configured URL.
+3. **Webhook.** `POST <serverUrl>/api/webhook` answers as ArgoCD's GitHub webhook does, from the `X-GitHub-Event` header
+   (`push`, `ping` and `pull_request` are parsed; any other event, or none, is a `400`), the shared secret the cluster
+   holds and the `X-Hub-Signature-256` header. Once a secret exists, a delivery with no signature, or whose
+   `sha256=<hex>` is not the HMAC-SHA256 of the raw body under the secret, is a `400` reading
+   `Webhook processing failed: HMAC verification failed`, and a correctly signed one is an empty `200`. The signature
+   is compared in constant time. Before a secret exists an unsigned delivery is accepted, as ArgoCD accepts one it
+   has no secret for. A body that is not JSON is a `400`. The delivery is then dropped: nothing refreshes. The route
+   needs no AWS credentials.
+
+   The secret is read from the cluster on each delivery (a read made in the last three seconds is reused), since it
+   is synced into the cluster after the capability exists. It is the `webhook.github.secret` key of the secret
+   labelled `argocd.argoproj.io/secret-type: webhook` in the capability's namespace, or named
+   `argocd-webhook-creds-secret` (what EKS fixes for the capability), else of ArgoCD's own `argocd-secret`. When the
+   cluster cannot be asked the delivery is a `503`, neither accepted nor refused. On a cluster with no k3s container
+   (mock mode) there is never a secret.
+
+   Only GitHub's events are parsed: ArgoCD's GitLab, Bitbucket and Gogs payloads, and its ApplicationSet webhook
+   (`/api/applicationset/webhook`), are not served.
 
 ## Cluster security group
 

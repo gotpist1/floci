@@ -10,9 +10,11 @@ import io.floci.aws.core.common.dns.DnsClientVpcSource.ClientVpc;
 import io.floci.aws.services.eks.model.Addon;
 import io.floci.aws.services.eks.model.AssociateAccessPolicyRequest;
 import io.floci.aws.services.eks.model.AssociatedAccessPolicy;
+import io.floci.aws.services.eks.model.Capability;
 import io.floci.aws.services.eks.model.Cluster;
 import io.floci.aws.services.eks.model.CreateAccessEntryRequest;
 import io.floci.aws.services.eks.model.CreateAddonRequest;
+import io.floci.aws.services.eks.model.CreateCapabilityRequest;
 import io.floci.aws.services.eks.model.CreateClusterRequest;
 import io.floci.aws.services.eks.model.CreateFargateProfileRequest;
 import io.floci.aws.services.eks.model.CreateNodeGroupRequest;
@@ -24,6 +26,7 @@ import io.floci.aws.services.eks.model.PodIdentityAssociation;
 import io.floci.aws.services.eks.model.Update;
 import io.floci.aws.services.eks.model.UpdateAccessEntryRequest;
 import io.floci.aws.services.eks.model.UpdateAddonRequest;
+import io.floci.aws.services.eks.model.UpdateCapabilityRequest;
 import io.floci.aws.services.eks.model.UpdateClusterConfigRequest;
 import io.floci.aws.services.eks.model.UpdatePodIdentityAssociationRequest;
 import jakarta.inject.Inject;
@@ -82,6 +85,7 @@ public class EksController {
     private final EksAccessEntryService accessEntries;
     private final EksPodIdentityAssociationService podIdentityAssociations;
     private final EksAddonService addons;
+    private final EksCapabilityService capabilities;
     private final ObjectMapper objectMapper;
     private final EksClusterManager clusterManager;
     private final ClientVpcs clientVpcs;
@@ -89,12 +93,13 @@ public class EksController {
     @Inject
     public EksController(EksService eksService, EksAccessEntryService accessEntries,
                          EksPodIdentityAssociationService podIdentityAssociations,
-                         EksAddonService addons, ObjectMapper objectMapper, EksClusterManager clusterManager,
-                         ClientVpcs clientVpcs) {
+                         EksAddonService addons, EksCapabilityService capabilities, ObjectMapper objectMapper,
+                         EksClusterManager clusterManager, ClientVpcs clientVpcs) {
         this.eksService = eksService;
         this.accessEntries = accessEntries;
         this.podIdentityAssociations = podIdentityAssociations;
         this.addons = addons;
+        this.capabilities = capabilities;
         this.objectMapper = objectMapper;
         this.clusterManager = clusterManager;
         this.clientVpcs = clientVpcs;
@@ -143,6 +148,7 @@ public class EksController {
     @Path("/clusters/{name}")
     public Response deleteCluster(@PathParam("name") String name) {
         Cluster cluster = eksService.deleteClusterInRequestRegion(name);
+        capabilities.deleteClusterCapabilities(cluster);
         return Response.ok(Map.of("cluster", toClusterResponse(cluster))).build();
     }
 
@@ -499,21 +505,26 @@ public class EksController {
     public Response listUpdates(@PathParam("name") String name,
                                 @QueryParam("addonName") String addonName,
                                 @QueryParam("nodegroupName") String nodegroupName,
+                                @QueryParam("capabilityName") String capabilityName,
                                 @QueryParam("maxResults") String maxResults,
                                 @QueryParam("nextToken") String nextToken) {
         Cluster cluster = eksService.requireClusterInRequestRegion(name);
         boolean nodegroupNamed = nodegroupName != null && !nodegroupName.isBlank();
         boolean addonNamed = addonName != null && !addonName.isBlank();
-        if (nodegroupNamed && addonNamed) {
+        boolean capabilityNamed = capabilityName != null && !capabilityName.isBlank();
+        if ((nodegroupNamed ? 1 : 0) + (addonNamed ? 1 : 0) + (capabilityNamed ? 1 : 0) > 1) {
             throw new AwsException("InvalidParameterException",
                     "Only one of nodegroupName, addonName and capabilityName can be specified.", 400);
         }
         if ((nodegroupNamed && !eksService.listNodeGroups(name).contains(nodegroupName))
-                || (addonNamed && !addons.hasAddon(cluster, addonName))) {
+                || (addonNamed && !addons.hasAddon(cluster, addonName))
+                || (capabilityNamed && !capabilities.hasCapability(cluster, capabilityName))) {
             throw new AwsException("ResourceNotFoundException", "The requested resource does not exist.", 404);
         }
-        PaginatedResult<String> page = addons.listUpdateIds(cluster, addonName, nodegroupName,
-                Pagination.parseMaxResults(maxResults, "InvalidParameterException"), nextToken);
+        Integer limit = Pagination.parseMaxResults(maxResults, "InvalidParameterException");
+        PaginatedResult<String> page = capabilityNamed
+                ? capabilities.listUpdateIds(cluster, capabilityName, limit, nextToken)
+                : addons.listUpdateIds(cluster, addonName, nodegroupName, limit, nextToken);
         return Response.ok(page.nextToken() == null
                 ? Map.of("updateIds", page.items())
                 : Map.of("updateIds", page.items(), "nextToken", page.nextToken())).build();
@@ -524,10 +535,70 @@ public class EksController {
     public Response describeUpdate(@PathParam("name") String name,
                                    @PathParam("updateId") String updateId,
                                    @QueryParam("addonName") String addonName,
-                                   @QueryParam("nodegroupName") String nodegroupName) {
+                                   @QueryParam("nodegroupName") String nodegroupName,
+                                   @QueryParam("capabilityName") String capabilityName) {
         Cluster cluster = eksService.requireClusterInRequestRegion(name);
-        Update update = addons.describeUpdate(cluster, updateId, addonName);
+        Update update = capabilityName != null && !capabilityName.isBlank()
+                ? capabilities.describeUpdate(cluster, updateId, capabilityName)
+                : addons.describeUpdate(cluster, updateId, addonName);
         return Response.ok(Map.of("update", update)).build();
+    }
+
+    /** The body is checked against its botocore shape as {@link #createCluster} checks its own. */
+    @POST
+    @Path("/clusters/{name}/capabilities")
+    public Response createCapability(@PathParam("name") String name, JsonNode body) {
+        Cluster cluster = eksService.requireClusterInRequestRegion(name);
+        CreateCapabilityRequest request = null;
+        if (body != null) {
+            EksRequestShapes.check("CreateCapability", body);
+            try {
+                request = objectMapper.treeToValue(body, CreateCapabilityRequest.class);
+            } catch (JacksonException e) {
+                throw new AwsException("SerializationException", e.getOriginalMessage(), 400);
+            }
+        }
+        Capability capability = capabilities.create(cluster, request);
+        return Response.ok(Map.of("capability", capability)).build();
+    }
+
+    @GET
+    @Path("/clusters/{name}/capabilities")
+    public Response listCapabilities(@PathParam("name") String name,
+                                     @QueryParam("maxResults") String maxResults,
+                                     @QueryParam("nextToken") String nextToken) {
+        Cluster cluster = eksService.requireClusterInRequestRegion(name);
+        EksCapabilityService.CapabilitiesPage page = capabilities.list(cluster,
+                Pagination.parseMaxResults(maxResults, "InvalidParameterException"), nextToken);
+        return Response.ok(page.nextToken() == null
+                ? Map.of("capabilities", page.capabilities())
+                : Map.of("capabilities", page.capabilities(), "nextToken", page.nextToken())).build();
+    }
+
+    @GET
+    @Path("/clusters/{name}/capabilities/{capabilityName}")
+    public Response describeCapability(@PathParam("name") String name,
+                                       @PathParam("capabilityName") String capabilityName) {
+        Cluster cluster = eksService.requireClusterInRequestRegion(name);
+        return Response.ok(Map.of("capability", capabilities.describe(cluster, capabilityName))).build();
+    }
+
+    @POST
+    @Path("/clusters/{name}/capabilities/{capabilityName}")
+    public Response updateCapability(@PathParam("name") String name,
+                                     @PathParam("capabilityName") String capabilityName,
+                                     UpdateCapabilityRequest request) {
+        Cluster cluster = eksService.requireClusterInRequestRegion(name);
+        Update update = capabilities.update(cluster, capabilityName, request);
+        return Response.ok(Map.of("update", update)).build();
+    }
+
+    @DELETE
+    @Path("/clusters/{name}/capabilities/{capabilityName}")
+    public Response deleteCapability(@PathParam("name") String name,
+                                     @PathParam("capabilityName") String capabilityName) {
+        Cluster cluster = eksService.requireClusterInRequestRegion(name);
+        return Response.ok(Map.of("capability", capabilities.delete(cluster, capabilityName))).build();
     }
 
     @DELETE

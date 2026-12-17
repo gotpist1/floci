@@ -1,0 +1,18 @@
+package io.floci.aws.services.eks.model;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import io.quarkus.runtime.annotations.RegisterForReflection;
+
+@RegisterForReflection
+@JsonIgnoreProperties(ignoreUnknown = true)
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public record CapabilitySummary(
+        String capabilityName,
+        String arn,
+        String type,
+        String status,
+        String version,
+        double createdAt,
+        double modifiedAt
+) {}

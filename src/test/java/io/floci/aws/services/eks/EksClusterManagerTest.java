@@ -7530,6 +7530,7 @@ class EksClusterManagerTest {
                     Mockito.mock(EksAccessEntryService.class),
                     Mockito.mock(EksPodIdentityAssociationService.class),
                     Mockito.mock(EksAddonService.class),
+                    Mockito.mock(EksCapabilityService.class),
                     mapper,
                     Mockito.mock(EksClusterManager.class),
                     null);
@@ -7576,6 +7577,7 @@ class EksClusterManagerTest {
             ClientVpcs clientVpcs = Mockito.mock(ClientVpcs.class);
             EksController controller = new EksController(eksService, Mockito.mock(EksAccessEntryService.class),
                     Mockito.mock(EksPodIdentityAssociationService.class), Mockito.mock(EksAddonService.class),
+                    Mockito.mock(EksCapabilityService.class),
                     new ObjectMapper(), manager, clientVpcs);
             ClientVpc inItsVpc = new ClientVpc("000000000000", "us-east-1", "vpc-cluster");
             String privateEndpoint = "https://" + id + ".gr7.us-east-1.eks.amazonaws.com";
@@ -7614,6 +7616,7 @@ class EksClusterManagerTest {
                     Mockito.mock(EksAccessEntryService.class),
                     Mockito.mock(EksPodIdentityAssociationService.class),
                     Mockito.mock(EksAddonService.class),
+                    Mockito.mock(EksCapabilityService.class),
                     JacksonConfig.jsonMapperBuilder()
                             .findAndAddModules()
                             .build(),
@@ -7640,6 +7643,7 @@ class EksClusterManagerTest {
                     Mockito.mock(EksAccessEntryService.class),
                     Mockito.mock(EksPodIdentityAssociationService.class),
                     Mockito.mock(EksAddonService.class),
+                    Mockito.mock(EksCapabilityService.class),
                     JacksonConfig.jsonMapperBuilder()
                             .findAndAddModules()
                             .build(),

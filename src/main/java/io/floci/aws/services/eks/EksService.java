@@ -144,6 +144,7 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
     private final EksAccessEntryService accessEntries;
     private final EksPodIdentityAssociationService podIdentityAssociations;
     private final EksAddonService addons;
+    private final EksCapabilityService capabilities;
     /** Looked up when used: the reconciler depends on this service. */
     private final jakarta.enterprise.inject.Instance<EksAutoModeCleanup> autoModeCleanups;
     private final AutoScalingService autoScaling;
@@ -171,13 +172,25 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
     private final Set<String> clustersBeingCreated = ConcurrentHashMap.newKeySet();
     private final Map<String, ClusterCreateClaim> pendingClusterCreates = new ConcurrentHashMap<>();
 
-    @Inject
+    /** As below, with no EKS capabilities, so none to tag. */
     public EksService(StorageFactory storageFactory, EmulatorConfig config,
             RegionResolver regionResolver, EksClusterManager clusterManager, Ec2Service ec2Service,
             EksOidcService oidcService, EksAccessEntryService accessEntries,
             EksPodIdentityAssociationService podIdentityAssociations,
             EksAddonService addons, AutoScalingService autoScaling,
             jakarta.enterprise.inject.Instance<EksAutoModeCleanup> autoModeCleanups) {
+        this(storageFactory, config, regionResolver, clusterManager, ec2Service, oidcService, accessEntries,
+                podIdentityAssociations, addons, autoScaling, autoModeCleanups, null);
+    }
+
+    @Inject
+    public EksService(StorageFactory storageFactory, EmulatorConfig config,
+            RegionResolver regionResolver, EksClusterManager clusterManager, Ec2Service ec2Service,
+            EksOidcService oidcService, EksAccessEntryService accessEntries,
+            EksPodIdentityAssociationService podIdentityAssociations,
+            EksAddonService addons, AutoScalingService autoScaling,
+            jakarta.enterprise.inject.Instance<EksAutoModeCleanup> autoModeCleanups,
+            EksCapabilityService capabilities) {
         this.storage = storageFactory.create("eks", "eks-clusters.json",
                 new TypeReference<Map<String, Cluster>>() {
                 });
@@ -197,6 +210,7 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
         this.accessEntries = accessEntries;
         this.podIdentityAssociations = podIdentityAssociations;
         this.addons = addons;
+        this.capabilities = capabilities;
         this.autoScaling = autoScaling;
         this.autoModeCleanups = autoModeCleanups;
         if (this.clusterManager != null) {
@@ -1236,6 +1250,8 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
                 case "node-groups" -> describeNodeGroup(clusterName, name).getNodegroupArn();
                 case "fargate-profiles" -> fargateAuthorizationArn(cluster.get(), name).orElse(null);
                 case "addons" -> addons.authorizationArn(cluster.get(), name).orElse(null);
+                case "capabilities" -> capabilities == null ? null
+                        : capabilities.authorizationArn(cluster.get(), name).orElse(null);
                 case "access-entries" -> accessEntries.describe(cluster.get(), name).accessEntryArn();
                 case "pod-identity-associations" -> podIdentityAssociations.describe(cluster.get(), name).associationArn();
                 case "updates" -> {
@@ -2942,6 +2958,9 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
                             .map(found -> applyTags(found.tags(), change, found.retag()));
             case "addon" -> addons == null ? Optional.empty() : storage.get(clusterKey)
                     .flatMap(cluster -> addons.retag(cluster, childName, resourceArn, change));
+            case "capability" -> capabilities == null ? Optional.empty() : storage.get(clusterKey)
+                    .flatMap(cluster -> capabilities.retag(cluster, capabilityName(parts), resourceArn,
+                            change));
             case "podidentityassociation" -> podIdentityAssociations == null ? Optional.empty()
                     : storage.get(clusterKey)
                             .flatMap(cluster -> podIdentityAssociations.retag(cluster, childName, resourceArn, change));
@@ -2951,6 +2970,11 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
         };
         return tags.orElseThrow(() -> new AwsException("NotFoundException",
                 "Resource not found: " + resourceArn, 404));
+    }
+
+    /** The name in a capability ARN's resource, {@code capability/<cluster>/<type>/<name>/<id>}, split on its slashes. */
+    private static String capabilityName(String[] resourceParts) {
+        return resourceParts.length > 3 ? resourceParts[3] : "";
     }
 
     /**
@@ -2976,6 +3000,9 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
                     .map(Taggable::tags);
             case "addon" -> addons == null ? Optional.empty()
                     : cluster.flatMap(found -> addons.tagsInAccount(account, found, child, arn));
+            case "capability" -> capabilities == null ? Optional.empty()
+                    : cluster.flatMap(found -> capabilities.tagsInAccount(account, found, capabilityName(parts),
+                            arn));
             case "podidentityassociation" -> podIdentityAssociations == null ? Optional.empty()
                     : cluster.flatMap(found -> podIdentityAssociations.tagsInAccount(account, found, child, arn));
             case "access-entry" -> accessEntries == null ? Optional.empty()

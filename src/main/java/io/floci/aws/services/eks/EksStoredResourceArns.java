@@ -17,7 +17,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * IAM's lookups of what EKS holds, for the {@code eks} namespace: the node group, add-on, Fargate profile or access
+ * IAM's lookups of what EKS holds, for the {@code eks} namespace: the node group, add-on, capability, Fargate profile or access
  * entry a request names by its cluster and its name or principal, whose ARN ends in an id EKS minted, which the
  * generated request-resource table asks EKS to find, what an access entry records, and the tags of what EKS holds.
  */
@@ -29,6 +29,7 @@ public class EksStoredResourceArns implements StoredResourceArns {
     private static final Map<String, String> COLLECTIONS = Map.of(
             "nodegroup", "node-groups",
             "addon", "addons",
+            "capability", "capabilities",
             "fargateprofile", "fargate-profiles",
             "access-entry", "access-entries");
 

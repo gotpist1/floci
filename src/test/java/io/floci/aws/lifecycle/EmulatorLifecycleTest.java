@@ -28,6 +28,7 @@ import io.floci.aws.services.ecs.EcsService;
 import io.floci.aws.services.ecs.EcsStartupHook;
 import io.floci.aws.services.ecs.container.EcsTaskRoleCredentialsServer;
 import io.floci.aws.services.ecs.container.EcsTaskRoleCredentialsServerLifecycleHook;
+import io.floci.aws.services.eks.EksCapabilityService;
 import io.floci.aws.services.eks.EksRestoreHook;
 import io.floci.aws.services.eks.EksService;
 import io.floci.aws.services.elasticache.ElastiCacheMemcachedService;
@@ -216,6 +217,7 @@ class EmulatorLifecycleTest {
     @Mock private EmulatorConfig.AmazonMqServiceConfig amazonMqServiceConfig;
     @Mock private EmulatorConfig.SageMakerServiceConfig sageMakerServiceConfig;
     @Mock private EksService eksService;
+    @Mock private EksCapabilityService eksCapabilityService;
     @Mock private CodeArtifactService codeArtifactService;
     @Mock private CloudWatchMetricsService cloudWatchMetricsService;
     @Mock private InitializationHooksRunner initializationHooksRunner;
@@ -359,7 +361,7 @@ class EmulatorLifecycleTest {
         ec2MetadataServerHook = new Ec2MetadataServerLifecycleHook(config, ec2MetadataServer);
         ecsTaskRoleCredentialsServerHook = new EcsTaskRoleCredentialsServerLifecycleHook(config,
                 ecsTaskRoleCredentialsServer);
-        eksRestoreHook = new EksRestoreHook(config, eksService, ec2MetadataServerHook);
+        eksRestoreHook = new EksRestoreHook(config, eksService, eksCapabilityService, ec2MetadataServerHook);
         iamBannerContributor = new IamBannerContributor(config);
         // Listed backwards: the lifecycle orders them itself, whatever order CDI lists them in.
         List<ShutdownHook> hooks = allShutdownHooks().reversed();
