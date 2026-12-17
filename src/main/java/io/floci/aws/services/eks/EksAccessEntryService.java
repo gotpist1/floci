@@ -381,6 +381,17 @@ public class EksAccessEntryService {
                 .filter(entry -> "EC2_LINUX".equals(entry.type()) || AUTO_MODE_NODE_TYPE.equals(entry.type()));
     }
 
+    /** Whether the cluster has an access entry for the principal, whatever the cluster's status. */
+    public synchronized boolean exists(Cluster cluster, String principal) {
+        return entries.get(prefix(cluster) + principal).isPresent();
+    }
+
+    /** Whether the cluster's authentication mode takes access entries, as API and API_AND_CONFIG_MAP do. */
+    public boolean usesAccessEntries(Cluster cluster) {
+        return cluster.getAccessConfig() != null
+                && !"CONFIG_MAP".equals(cluster.getAccessConfig().authenticationMode());
+    }
+
     public synchronized AccessEntry describe(Cluster cluster, String principal) {
         return storedEntry(cluster, principal).entry();
     }

@@ -14,6 +14,7 @@ import io.floci.aws.services.eks.model.Capability;
 import io.floci.aws.services.eks.model.CapabilityConfiguration;
 import io.floci.aws.services.eks.model.CapabilitySummary;
 import io.floci.aws.services.eks.model.Cluster;
+import io.floci.aws.services.eks.model.CreateAccessEntryRequest;
 import io.floci.aws.services.eks.model.CreateCapabilityRequest;
 import io.floci.aws.services.eks.model.Update;
 import io.floci.aws.services.eks.model.UpdateCapabilityRequest;
@@ -84,40 +85,53 @@ public class EksCapabilityService {
     private final StorageBackend<String, String> deletedArns;
     private final IamService iam;
     private final EksArgoCdEmulation argoCd;
+    private final EksAccessEntryService accessEntries;
     private final Supplier<String> baseUrl;
     private final Executor executor;
 
     @Inject
     public EksCapabilityService(StorageFactory storageFactory, IamService iam, EksArgoCdEmulation argoCd,
-                                EmulatorConfig config) {
+                                EksAccessEntryService accessEntries, EmulatorConfig config) {
         this(storageFactory.create("eks", "eks-capabilities.json",
                         new TypeReference<Map<String, StoredCapability>>() {}),
                 storageFactory.create("eks", "eks-capability-updates.json",
                         new TypeReference<Map<String, StoredCapabilityUpdate>>() {}),
                 storageFactory.create("eks", "eks-capability-deleted-arns.json",
                         new TypeReference<Map<String, String>>() {}),
-                iam, argoCd, config::effectiveBaseUrl, Executors.newVirtualThreadPerTaskExecutor());
+                iam, argoCd, accessEntries, config::effectiveBaseUrl, Executors.newVirtualThreadPerTaskExecutor());
     }
 
     EksCapabilityService(StorageBackend<String, StoredCapability> storage,
                          StorageBackend<String, StoredCapabilityUpdate> updatesStorage,
                          StorageBackend<String, String> deletedArns, IamService iam, EksArgoCdEmulation argoCd,
-                         Supplier<String> baseUrl, Executor executor) {
+                         EksAccessEntryService accessEntries, Supplier<String> baseUrl, Executor executor) {
         this.storage = storage;
         this.updatesStorage = updatesStorage;
         this.deletedArns = deletedArns;
         this.iam = iam;
         this.argoCd = argoCd;
+        this.accessEntries = accessEntries;
         this.baseUrl = baseUrl;
         this.executor = executor;
     }
 
     /**
      * What is kept of a capability: the record as EKS answers it, bar the {@code serverUrl} that follows Floci's base
-     * URL, with the id its ARN and webhook route end in, the account that owns it, and the token that created it.
+     * URL, with the id its ARN and webhook route end in, the account that owns it, the token that created it, and
+     * whether the access entry of its role is one it made, and so removes.
      */
     @RegisterForReflection
-    public record StoredCapability(Capability capability, String id, String accountId, String clientRequestToken) {}
+    public record StoredCapability(Capability capability, String id, String accountId, String clientRequestToken,
+                                   boolean ownsAccessEntry) {
+
+        public StoredCapability(Capability capability, String id, String accountId, String clientRequestToken) {
+            this(capability, id, accountId, clientRequestToken, false);
+        }
+
+        StoredCapability with(Capability changed) {
+            return new StoredCapability(changed, id, accountId, clientRequestToken, ownsAccessEntry);
+        }
+    }
 
     @RegisterForReflection
     public record StoredCapabilityUpdate(Update update, String capabilityName) {}
@@ -176,7 +190,8 @@ public class EksCapabilityService {
             Capability capability = new Capability(name, arn(cluster, type, name, id), cluster.getName(), type,
                     request.roleArn(), "CREATING", VERSIONS.get(type), configuration, Map.copyOf(tags),
                     new Capability.Health(List.of()), now, now, request.deletePropagationPolicy());
-            created = new StoredCapability(capability, id, account, request.clientRequestToken());
+            created = new StoredCapability(capability, id, account, request.clientRequestToken(),
+                    ensureAccessEntry(cluster, request.roleArn()));
             AccountAwareStorageBackend.putInAccount(storage, account, key, created);
             AccountAwareStorageBackend.deleteInAccount(deletedArns, account, key);
         }
@@ -249,8 +264,14 @@ public class EksCapabilityService {
         Capability updated = new Capability(current.capabilityName(), current.arn(), current.clusterName(),
                 current.type(), roleArn, current.status(), current.version(), configuration, current.tags(),
                 current.health(), current.createdAt(), now, policy);
+        boolean owns = stored.ownsAccessEntry();
+        if (!roleArn.equals(current.roleArn())) {
+            // The role's entry goes with the capability that made it, unless another capability still uses the role.
+            releaseAccessEntry(cluster, stored, current.roleArn());
+            owns = ensureAccessEntry(cluster, roleArn);
+        }
         AccountAwareStorageBackend.putInAccount(storage, stored.accountId(), key(cluster, capabilityName),
-                new StoredCapability(updated, stored.id(), stored.accountId(), stored.clientRequestToken()));
+                new StoredCapability(updated, stored.id(), stored.accountId(), stored.clientRequestToken(), owns));
         Update update = new Update(UUID.randomUUID().toString(), "Successful", "CapabilityUpdate", params, now,
                 List.of());
         AccountAwareStorageBackend.putInAccount(updatesStorage, stored.accountId(),
@@ -269,6 +290,7 @@ public class EksCapabilityService {
         AccountAwareStorageBackend.putInAccount(deletedArns, stored.accountId(), key, stored.capability().arn());
         AccountAwareStorageBackend.deleteInAccount(storage, stored.accountId(), key);
         purgeUpdates(cluster, stored);
+        releaseAccessEntry(cluster, stored, stored.capability().roleArn());
         forgetSecret(cluster, stored.capability());
         Capability c = stored.capability();
         LOG.infov("Deleted EKS capability {0} on cluster {1}", capabilityName, cluster.getName());
@@ -336,6 +358,49 @@ public class EksCapabilityService {
         }
     }
 
+    /**
+     * The access entry EKS makes for a capability's role, so the role can reach the cluster. Returns whether this call
+     * made it: an entry that exists already is left as it is and is not the capability's to remove. A cluster that
+     * takes no access entries (authentication mode {@code CONFIG_MAP}) gets none.
+     */
+    private boolean ensureAccessEntry(Cluster cluster, String roleArn) {
+        if (!accessEntries.usesAccessEntries(cluster) || accessEntries.exists(cluster, roleArn)) {
+            return false;
+        }
+        accessEntries.create(cluster, new CreateAccessEntryRequest(roleArn, "STANDARD", null, null, null, null));
+        return true;
+    }
+
+    /**
+     * Removes the access entry of {@code roleArn} when {@code leaving} made it, and no other capability of the cluster
+     * uses the role; with another one that does, that one takes over removing it.
+     */
+    private void releaseAccessEntry(Cluster cluster, StoredCapability leaving, String roleArn) {
+        if (!leaving.ownsAccessEntry()) {
+            return;
+        }
+        String p = prefix(cluster);
+        Optional<StoredCapability> sharer = AccountAwareStorageBackend.scanInAccount(storage, leaving.accountId(),
+                        key -> key.startsWith(p)).stream()
+                .filter(other -> !other.id().equals(leaving.id()) && roleArn.equals(other.capability().roleArn()))
+                .findFirst();
+        if (sharer.isPresent()) {
+            AccountAwareStorageBackend.putInAccount(storage, leaving.accountId(),
+                    key(cluster, sharer.get().capability().capabilityName()), new StoredCapability(
+                            sharer.get().capability(), sharer.get().id(), sharer.get().accountId(),
+                            sharer.get().clientRequestToken(), true));
+            return;
+        }
+        try {
+            if (accessEntries.exists(cluster, roleArn)) {
+                accessEntries.delete(cluster, roleArn);
+            }
+        } catch (AwsException e) {
+            LOG.warnv("Could not remove the access entry of {0} on EKS cluster {1}: {2}", roleArn,
+                    cluster.getName(), e.getMessage());
+        }
+    }
+
     private void purgeUpdates(Cluster cluster, StoredCapability stored) {
         String p = prefix(cluster);
         for (String key : updatesStorage.keys().stream().filter(k -> k.startsWith(p)).toList()) {
@@ -374,7 +439,7 @@ public class EksCapabilityService {
                     c.status(), c.version(), c.configuration(), tags, c.health(), c.createdAt(), c.modifiedAt(),
                     c.deletePropagationPolicy());
             AccountAwareStorageBackend.putInAccount(storage, stored.accountId(), key,
-                    new StoredCapability(retagged, stored.id(), stored.accountId(), stored.clientRequestToken()));
+                    stored.with(retagged));
         }
         return Optional.of(tags);
     }
@@ -474,7 +539,7 @@ public class EksCapabilityService {
                 failure == null ? "ACTIVE" : "CREATE_FAILED", c.version(), c.configuration(), c.tags(), health,
                 c.createdAt(), EpochSeconds.fromInstant(Instant.now()), c.deletePropagationPolicy());
         AccountAwareStorageBackend.putInAccount(storage, stored.accountId(), key,
-                new StoredCapability(finished, stored.id(), stored.accountId(), stored.clientRequestToken()));
+                latest.get().with(finished));
     }
 
     private StoredCapability require(Cluster cluster, String capabilityName) {

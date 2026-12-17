@@ -260,6 +260,12 @@ enums and the update shapes follow botocore's EKS model. `UpdateCapability` is a
 - **Reported, not used**: the IAM Identity Center instance, its `idcManagedApplicationArn` (made up), the VPC endpoint
   ids and the RBAC role mappings are stored and returned and change nothing. The capability role is checked to exist
   and is never assumed, and its trust policy is not checked.
+- **Access entry**: creating a capability makes a `STANDARD` access entry for its `roleArn` on the cluster, before the
+  capability turns `ACTIVE`, so the role can be given an access policy (`AssociateAccessPolicy`) as on EKS. An entry
+  that already exists is left as it is. A cluster in `CONFIG_MAP` authentication mode gets none. Deleting the capability
+  deletes the entry only if the capability made it and no other capability of the cluster uses the role (that one then
+  removes it); an `UpdateCapability` that changes `roleArn` moves the entry the same way. An entry whose policies were
+  associated by hand is deleted with the capability that made it.
 - **Cluster deletion** deletes the cluster's capabilities, and what they made in a k3s cluster goes with the cluster.
 
 ### The ArgoCD capability is not ArgoCD

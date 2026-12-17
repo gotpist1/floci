@@ -6,6 +6,7 @@ import io.floci.aws.services.eks.model.Capability;
 import io.floci.aws.services.eks.model.CapabilityConfiguration;
 import io.floci.aws.services.eks.model.Cluster;
 import io.floci.aws.services.eks.model.ClusterStatus;
+import io.floci.aws.services.eks.model.CreateAccessEntryRequest;
 import io.floci.aws.services.eks.model.CreateCapabilityRequest;
 import io.floci.aws.services.eks.model.Update;
 import io.floci.aws.services.eks.model.UpdateCapabilityRequest;
@@ -17,9 +18,11 @@ import org.junit.jupiter.api.Test;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -30,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -732,6 +736,117 @@ class EksCapabilityServiceTest {
         assertEquals(List.of(), described.health().issues());
     }
 
+    @Test
+    void createMakesAStandardAccessEntryForTheRoleBeforeTheCapabilityIsActive() {
+        Fixture fixture = fixture();
+
+        fixture.service.create(fixture.cluster, request("ack", "ACK", null));
+
+        assertEquals(Set.of(ROLE), fixture.entries);
+        verify(fixture.accessEntries).create(fixture.cluster,
+                new CreateAccessEntryRequest(ROLE, "STANDARD", null, null, null, null));
+        assertEquals("CREATING", fixture.service.describe(fixture.cluster, "ack").status());
+    }
+
+    @Test
+    void anExistingAccessEntryIsLeftAloneAndSurvivesTheCapability() {
+        Fixture fixture = fixture();
+        fixture.entries.add(ROLE);
+
+        fixture.service.create(fixture.cluster, request("ack", "ACK", null));
+        fixture.runPending();
+        fixture.service.delete(fixture.cluster, "ack");
+
+        verify(fixture.accessEntries, never()).create(any(), any());
+        verify(fixture.accessEntries, never()).delete(any(), anyString());
+        assertEquals(Set.of(ROLE), fixture.entries);
+    }
+
+    @Test
+    void deletingTheCapabilityRemovesTheEntryItMade() {
+        Fixture fixture = fixture();
+        fixture.service.create(fixture.cluster, request("ack", "ACK", null));
+        fixture.runPending();
+
+        fixture.service.delete(fixture.cluster, "ack");
+
+        assertEquals(Set.of(), fixture.entries);
+    }
+
+    @Test
+    void anotherCapabilityOfTheSameRoleKeepsTheEntryAndTakesOverRemovingIt() {
+        Fixture fixture = fixture();
+        fixture.service.create(fixture.cluster, request("ack", "ACK", null));
+        fixture.service.create(fixture.cluster, request("kro", "KRO", null));
+        fixture.runPending();
+
+        fixture.service.delete(fixture.cluster, "ack");
+        assertEquals(Set.of(ROLE), fixture.entries);
+
+        fixture.service.delete(fixture.cluster, "kro");
+        assertEquals(Set.of(), fixture.entries);
+    }
+
+    @Test
+    void aClusterThatTakesNoAccessEntriesGetsNone() {
+        Fixture fixture = fixture();
+        when(fixture.accessEntries.usesAccessEntries(any())).thenReturn(false);
+
+        fixture.service.create(fixture.cluster, request("ack", "ACK", null));
+        fixture.runPending();
+        fixture.service.delete(fixture.cluster, "ack");
+
+        verify(fixture.accessEntries, never()).create(any(), any());
+        verify(fixture.accessEntries, never()).delete(any(), anyString());
+    }
+
+    @Test
+    void changingTheRoleMovesTheEntryItMade() {
+        Fixture fixture = fixture();
+        String newRole = "arn:aws:iam::" + ACCOUNT + ":role/other-role";
+        fixture.role("other-role", newRole);
+        fixture.service.create(fixture.cluster, request("ack", "ACK", null));
+        fixture.runPending();
+
+        fixture.service.update(fixture.cluster, "ack", new UpdateCapabilityRequest(newRole, null, null, null));
+        assertEquals(Set.of(newRole), fixture.entries);
+
+        fixture.service.delete(fixture.cluster, "ack");
+        assertEquals(Set.of(), fixture.entries);
+    }
+
+    @Test
+    void changingToARoleThatAlreadyHasAnEntryLeavesItAlone() {
+        Fixture fixture = fixture();
+        String newRole = "arn:aws:iam::" + ACCOUNT + ":role/other-role";
+        fixture.role("other-role", newRole);
+        fixture.entries.add(newRole);
+        fixture.service.create(fixture.cluster, request("ack", "ACK", null));
+        fixture.runPending();
+
+        fixture.service.update(fixture.cluster, "ack", new UpdateCapabilityRequest(newRole, null, null, null));
+        assertEquals(Set.of(newRole), fixture.entries);
+
+        fixture.service.delete(fixture.cluster, "ack");
+        assertEquals(Set.of(newRole), fixture.entries);
+    }
+
+    @Test
+    void changingTheRoleKeepsTheOldEntryWhileAnotherCapabilityUsesIt() {
+        Fixture fixture = fixture();
+        String newRole = "arn:aws:iam::" + ACCOUNT + ":role/other-role";
+        fixture.role("other-role", newRole);
+        fixture.service.create(fixture.cluster, request("ack", "ACK", null));
+        fixture.service.create(fixture.cluster, request("kro", "KRO", null));
+        fixture.runPending();
+
+        fixture.service.update(fixture.cluster, "ack", new UpdateCapabilityRequest(newRole, null, null, null));
+
+        assertEquals(Set.of(ROLE, newRole), fixture.entries);
+        fixture.service.delete(fixture.cluster, "kro");
+        assertEquals(Set.of(newRole), fixture.entries);
+    }
+
     private static UpdateCapabilityRequest ackUpdate(CapabilityConfiguration.Ack ack) {
         return new UpdateCapabilityRequest(null, new UpdateCapabilityRequest.Configuration(null, ack), null, null);
     }
@@ -804,15 +919,24 @@ class EksCapabilityServiceTest {
         when(iam.findRole(ACCOUNT, "AmazonEKSCapabilityArgoCDRole")).thenReturn(Optional.of(role));
         EksArgoCdEmulation argoCd = mock(EksArgoCdEmulation.class);
         when(argoCd.hasKubernetes(any())).thenReturn(true);
+        Set<String> entries = new HashSet<>();
+        EksAccessEntryService accessEntries = mock(EksAccessEntryService.class);
+        when(accessEntries.usesAccessEntries(any())).thenReturn(true);
+        when(accessEntries.exists(any(), anyString())).thenAnswer(call -> entries.contains(call.<String>getArgument(1)));
+        when(accessEntries.create(any(), any())).thenAnswer(call -> {
+            entries.add(call.<CreateAccessEntryRequest>getArgument(1).principalArn());
+            return null;
+        });
+        doAnswer(call -> entries.remove(call.<String>getArgument(1))).when(accessEntries).delete(any(), anyString());
         List<Runnable> pending = new ArrayList<>();
         Executor queued = pending::add;
         EksCapabilityService service = new EksCapabilityService(capabilities, new InMemoryStorage<>(),
-                new InMemoryStorage<>(), iam, argoCd, () -> BASE_URL, queued);
-        return new Fixture(cluster("test-cluster"), iam, argoCd, service, pending);
+                new InMemoryStorage<>(), iam, argoCd, accessEntries, () -> BASE_URL, queued);
+        return new Fixture(cluster("test-cluster"), iam, argoCd, service, pending, entries, accessEntries);
     }
 
     private record Fixture(Cluster cluster, IamService iam, EksArgoCdEmulation argoCd, EksCapabilityService service,
-                           List<Runnable> pending) {
+                           List<Runnable> pending, Set<String> entries, EksAccessEntryService accessEntries) {
 
         /** Runs what the service handed its executor, as the background thread would have. */
         void runPending() {

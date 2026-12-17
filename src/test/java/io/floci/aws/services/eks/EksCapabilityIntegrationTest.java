@@ -73,6 +73,10 @@ class EksCapabilityIntegrationTest {
                     .body("capability.configuration.argoCd.rbacRoleMappings[0].role", equalTo("ADMIN"))
                     .body("capability.configuration.argoCd.rbacRoleMappings[0].identities[0].id", equalTo("group-1"));
 
+            // EKS makes the access entry of the capability's role, which the module then associates a policy with.
+            eks().get("/clusters/" + cluster + "/access-entries/" + URLEncoder.encode(roleArn, StandardCharsets.UTF_8))
+                    .then().statusCode(200).body("accessEntry.type", equalTo("STANDARD"));
+
             eks().get(base).then().statusCode(200)
                     .body("capabilities", hasSize(1))
                     .body("capabilities[0].capabilityName", equalTo("argocd"))
@@ -112,6 +116,8 @@ class EksCapabilityIntegrationTest {
                     .body("capability.arn", equalTo(arn));
             eks().get(base + "/argocd").then().statusCode(404)
                     .body("__type", equalTo("ResourceNotFoundException"));
+            eks().get("/clusters/" + cluster + "/access-entries/" + URLEncoder.encode(roleArn, StandardCharsets.UTF_8))
+                    .then().statusCode(404);
             eks().get(base).then().statusCode(200).body("capabilities", hasSize(0));
             assertThat(serverUrl, matchesPattern("http://localhost:4566/_floci/eks/capabilities/[0-9a-f-]{36}"));
             given().header("Content-Type", "application/json").header("X-GitHub-Event", "push").body("{}")
