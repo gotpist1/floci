@@ -1271,6 +1271,21 @@ health checks and load balancers dial the pod addresses on the VPC's Docker netw
   replaced on its data volume when Floci starts, as one with another capacity is. A node on k3s's network is replaced
   only when its replacement would run the VPC's, so one that fell back stays as it is until its subnet has a free `/28`.
   A replacement that fails leaves the node running as it was, with the prefixes it was started with.
+- **Pod subnets**: on an Auto Mode cluster, a NodeClass with `podSubnetSelectorTerms` has its nodes' pods take
+  addresses from those subnets, as on EKS. Every 10 seconds Floci reads the cluster's NodeClasses
+  (`nodeclasses.eks.amazonaws.com`) and takes the first pod subnet, named by an `id` term, that lies in the Availability
+  Zone of the node's own subnet; terms that select by tag are not read. It leases `FLOCI_SERVICES_EKS_VPC_POD_PREFIXES`
+  `/28` prefixes of that subnet's declared CIDR block and gives them to the running node: new pods take their addresses
+  from them, and pods already running keep theirs, as they do on EKS after the VPC CNI's custom networking is turned on.
+  The prefixes are kept on the cluster, so a restart gives the node the same ones, and are given back with the cluster
+  or when the NodeClass names another subnet. The subnet must lie in a secondary CIDR block of the VPC
+  (`AssociateVpcCidrBlock`), whose addresses are not on the VPC's Docker network (Floci gives the instances of such a
+  subnet a slice of the network instead); one whose own addresses are on the network is not used, as they are the
+  containers'. Pods on a pod subnet leave for anything but the node's pods through the node's address: nothing on the
+  VPC's Docker network can answer an address of a secondary block. The limits: only the node Floci runs for the cluster is given pod
+  subnets, not the nodes Auto Mode compute launches, a NodeClass that later stops naming pod subnets leaves the
+  node's pods where they are, and the interface's `ipv4PrefixSet` and the load balancers' `ip` targets know only the
+  node subnet's prefixes, so a pod on a pod subnet is not registered as a target.
 - **Falls back to k3s's network** when `FLOCI_SERVICES_EKS_DISABLE_CNI` leaves the pod network to an external CNI, or
   when the node holds no address or prefix in a Docker-backed subnet; a warning says which. On Docker Desktop for macOS
   and Windows, as with any container address, the host cannot dial pod addresses; containers and Floci in a container

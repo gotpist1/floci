@@ -3409,6 +3409,40 @@ class Ec2ServiceTest {
         verify(fixture.vpcNetworks()).releasePrivateIp("000000000000", "us-east-1", fixture.subnetId(), "10.60.0.230");
     }
 
+    /** A subnet outside the VPC's Docker network, as one in a secondary CIDR block, is leased by its declared block. */
+    @Test
+    void prefixesOfASubnetAreLeasedByItsDeclaredBlockAndHoldTheirAddressesUntilReleased() {
+        MockedNetworkFixture fixture = mockedNetworkFixture("10.60.0.0/24");
+        Ec2Service service = fixture.service();
+        String subnetId = fixture.subnetId();
+        int before = service.describeSubnets("us-east-1", List.of(subnetId), Map.of()).getFirst()
+                .getAvailableIpAddressCount();
+
+        assertEquals(List.of("10.60.0.224/28", "10.60.0.208/28"),
+                service.allocateSubnetPrefixes("000000000000", "us-east-1", subnetId, 2));
+        assertEquals(List.of("10.60.0.192/28"),
+                service.allocateSubnetPrefixes("000000000000", "us-east-1", subnetId, 1));
+        assertEquals(List.of("10.60.0.176/28"), service.reserveSubnetPrefixes("000000000000", "us-east-1", subnetId,
+                List.of("10.60.0.224/28", "10.60.0.176/28")), "a prefix already leased is not reserved twice");
+        assertEquals(before - 64, service.describeSubnets("us-east-1", List.of(subnetId), Map.of()).getFirst()
+                .getAvailableIpAddressCount());
+
+        for (String prefix : List.of("10.60.0.224/28", "10.60.0.208/28", "10.60.0.192/28", "10.60.0.176/28")) {
+            service.releaseVpcPrefix("000000000000", "us-east-1", subnetId, prefix);
+        }
+        assertEquals(before, service.describeSubnets("us-east-1", List.of(subnetId), Map.of()).getFirst()
+                .getAvailableIpAddressCount());
+    }
+
+    @Test
+    void noSubnetPrefixIsLeasedOfAnUnknownSubnetOrOneOutsideItsBlock() {
+        MockedNetworkFixture fixture = mockedNetworkFixture("10.60.0.0/24");
+
+        assertTrue(fixture.service().allocateSubnetPrefixes("000000000000", "us-east-1", "subnet-unknown", 1).isEmpty());
+        assertTrue(fixture.service().reserveSubnetPrefixes("000000000000", "us-east-1", fixture.subnetId(),
+                List.of("10.61.0.224/28")).isEmpty());
+    }
+
     /** Without knowing which addresses Docker's containers hold, no prefix is leased or reserved. */
     @Test
     void noPrefixIsLeasedOrReservedWhenDockerCannotSayWhichAddressesItsContainersHold() {

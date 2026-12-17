@@ -180,7 +180,8 @@ public class EksController {
         }
         if (cluster == null || (!cluster.isExplicitVersion() && cluster.getNodeInstanceType() == null
                 && cluster.getNodePrivateIp() == null && cluster.getNodeSubnetId() == null
-                && cluster.getNodePodPrefixes() == null
+                && cluster.getNodePodPrefixes() == null && cluster.getNodePodSubnetId() == null
+                && cluster.getNodePodSubnetPrefixes() == null
                 && cluster.getClusterArgs() == null && cluster.getDefaultStorageClass() == null
                 && cluster.getJoinedInstanceIds() == null && cluster.getDockerNameRegion() == null
                 && cluster.getCreateRequest() == null && cluster.getClientRequestToken() == null
@@ -194,6 +195,8 @@ public class EksController {
         response.setNodePrivateIp(null);
         response.setNodeSubnetId(null);
         response.setNodePodPrefixes(null);
+        response.setNodePodSubnetId(null);
+        response.setNodePodSubnetPrefixes(null);
         response.setClusterArgs(null);
         response.setDefaultStorageClass(null);
         response.setJoinedInstanceIds(null);

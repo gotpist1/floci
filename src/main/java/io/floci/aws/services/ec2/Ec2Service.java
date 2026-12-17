@@ -638,6 +638,67 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
         });
     }
 
+    /**
+     * Leases up to {@code count} IPv4 /28 prefixes of a subnet by its declared CIDR block, none of whose addresses
+     * anything else holds, for a container that hands their addresses out itself, as {@link #allocateVpcPrefixes} does
+     * for a Docker-backed subnet. A subnet in a VPC's secondary CIDR block is not Docker-backed: its addresses are
+     * not on the VPC's Docker network, and only pods take them, so nothing but what Floci holds there is to avoid.
+     * The highest free prefixes are taken, keeping clear of the addresses AWS reserves at either end of a subnet.
+     * {@link #releaseVpcPrefix} gives them back.
+     *
+     * @return the prefixes leased: fewer when the subnet has no other free one, none when it is unknown or not IPv4
+     */
+    public List<String> allocateSubnetPrefixes(String accountId, String region, String subnetId, int count) {
+        return leaseSubnetPrefixes(accountId, region, subnetId, count, List.of());
+    }
+
+    /** Re-claims prefixes a container leased by {@link #allocateSubnetPrefixes} before a restart; the ones still free. */
+    public List<String> reserveSubnetPrefixes(String accountId, String region, String subnetId, List<String> prefixes) {
+        return prefixes == null || prefixes.isEmpty() ? List.of()
+                : leaseSubnetPrefixes(accountId, region, subnetId, prefixes.size(), prefixes);
+    }
+
+    private List<String> leaseSubnetPrefixes(String accountId, String region, String subnetId, int count,
+                                             List<String> wanted) {
+        if (subnetId == null || count <= 0) {
+            return List.of();
+        }
+        return RequestScopes.callAs(accountId, region, () -> {
+            Optional<Cidr4> block = subnets.get(key(region, subnetId)).map(Subnet::getCidrBlock)
+                    .flatMap(Cidr4::parse);
+            if (block.isEmpty() || block.get().prefix() > VpcNetworkManager.PREFIX_LENGTH) {
+                return List.<String>of();
+            }
+            long size = 1L << (32 - VpcNetworkManager.PREFIX_LENGTH);
+            synchronized (privateIpAllocationLock) {
+                Set<String> held = new HashSet<>(privateIpsHeldOnVpcNetwork(region, subnetId));
+                List<String> leased = new ArrayList<>();
+                List<Long> starts = new ArrayList<>();
+                if (wanted.isEmpty()) {
+                    for (long start = (block.get().size() - size - 1) / size * size; start >= 4; start -= size) {
+                        starts.add(block.get().network() + start);
+                    }
+                } else {
+                    wanted.forEach(prefix -> Cidr4.parse(prefix).filter(cidr -> cidr.prefix()
+                            == VpcNetworkManager.PREFIX_LENGTH && block.get().contains(cidr))
+                            .ifPresent(cidr -> starts.add(cidr.network())));
+                }
+                for (long network : starts) {
+                    if (leased.size() >= count) {
+                        break;
+                    }
+                    List<String> addresses = VpcNetworkManager.prefixAddresses(network);
+                    if (addresses.stream().noneMatch(held::contains)) {
+                        containerPrivateIps.computeIfAbsent(containerKey(region, subnetId), ignored -> new HashSet<>())
+                                .addAll(addresses);
+                        leased.add(addresses.getFirst() + "/" + VpcNetworkManager.PREFIX_LENGTH);
+                    }
+                }
+                return leased;
+            }
+        });
+    }
+
     public void releaseVpcPrefix(String accountId, String region, String subnetId, String prefix) {
         Optional<Cidr4> parsed = prefix == null ? Optional.empty() : Cidr4.parse(prefix);
         if (parsed.isEmpty()) {

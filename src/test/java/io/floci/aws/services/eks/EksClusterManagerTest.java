@@ -754,7 +754,8 @@ class EksClusterManagerTest {
 
         assertEquals(List.of("sh", "-c"), EksClusterManager.VPC_POD_NETWORK_ENTRYPOINT.subList(0, 2));
         assertTrue(script.contains("ln -sf /bin/cni /opt/cni/bin/$plugin"), script);
-        assertTrue(script.contains("> /etc/cni/net.d/10-floci-vpc.conflist"), script);
+        assertTrue(script.contains("mv -f /etc/cni/net.d/.10-floci-vpc.conflist.tmp /etc/cni/net.d/10-floci-vpc.conflist"),
+                script);
         assertTrue(script.contains("ip addr add \"$gateway\" dev cni0"), script);
         assertTrue(script.contains("echo 1 > \"/proc/sys/net/ipv4/conf/$iface/proxy_arp\""), script);
         assertTrue(script.contains("-s \"$prefix\" ! -d \"$FLOCI_VPC_CIDR\" -j MASQUERADE"), script);
@@ -772,6 +773,48 @@ class EksClusterManagerTest {
                         + " \"routes\": [{\"dst\": \"0.0.0.0/0\"}]}}, {\"type\": \"portmap\","
                         + " \"capabilities\": {\"portMappings\": true}}]}",
                 EksClusterManager.podCniConfig(List.of("10.0.1.224/28", "10.0.1.208/28")));
+    }
+
+    @Test
+    void theNodeAnswersForPodSubnetPrefixesWhileNewPodsTakeAddressesFromThem() {
+        EksClusterManager.VpcPodNetwork network = new EksClusterManager.VpcPodNetwork("10.0.0.0/16",
+                List.of("10.0.1.224/28"), List.of("100.64.0.224/28"));
+
+        Map<String, String> env = network.env("10.0.1.10");
+
+        assertEquals("10.0.1.224/28 100.64.0.224/28", env.get("FLOCI_POD_PREFIXES"));
+        assertEquals("100.64.0.224/28", env.get("FLOCI_POD_SUBNET_PREFIXES"));
+        assertEquals("10.0.1.225/28 100.64.0.225/28", env.get("FLOCI_POD_GATEWAYS"));
+        assertEquals(EksClusterManager.podCniConfig(List.of("100.64.0.224/28")), env.get("FLOCI_POD_CNI_CONFIG"));
+    }
+
+    @Test
+    void withoutPodSubnetPrefixesPodsTakeTheNodeSubnetPrefixes() {
+        EksClusterManager.VpcPodNetwork network = new EksClusterManager.VpcPodNetwork("10.0.0.0/16",
+                List.of("10.0.1.224/28", "10.0.1.208/28"));
+
+        Map<String, String> env = network.env("10.0.1.10");
+
+        assertEquals("10.0.1.224/28 10.0.1.208/28", env.get("FLOCI_POD_PREFIXES"));
+        assertEquals("", env.get("FLOCI_POD_SUBNET_PREFIXES"));
+        assertEquals(EksClusterManager.podCniConfig(List.of("10.0.1.224/28", "10.0.1.208/28")),
+                env.get("FLOCI_POD_CNI_CONFIG"));
+    }
+
+    @Test
+    void thePodNetworkSetupRunsOnARunningNodeAndKeepsPodSubnetTrafficUnmasqueraded() {
+        String setup = EksClusterManager.VPC_POD_NETWORK_SETUP;
+
+        assertTrue(setup.contains("mv -f /etc/cni/net.d/.10-floci-vpc.conflist.tmp /etc/cni/net.d/10-floci-vpc.conflist"),
+                "the configuration is moved into place whole: " + setup);
+        assertTrue(setup.contains("-d \"$prefix\" -j RETURN"), setup);
+        assertTrue(setup.contains("-s \"$prefix\" -d \"$peer\" -j RETURN"), setup);
+        assertTrue(setup.contains("-s \"$prefix\" -j MASQUERADE"),
+                "pods on a pod subnet leave the node's pods and the VPC through the node's address: " + setup);
+        assertTrue(setup.contains("for prefix in $FLOCI_POD_SUBNET_PREFIXES"), setup);
+        assertTrue(!setup.contains("exec /bin/k3s") && !setup.contains("make-rshared"),
+                "run on a node that is up, it must not start k3s again: " + setup);
+        assertTrue(EksClusterManager.VPC_POD_NETWORK_ENTRYPOINT.get(2).startsWith(setup));
     }
 
     private static Container survivingContainer(String id) {

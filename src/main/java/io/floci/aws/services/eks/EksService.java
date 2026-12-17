@@ -405,6 +405,27 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
                 && (accountId == null || c.getAccountId() == null || accountId.equals(c.getAccountId()))));
     }
 
+    /**
+     * Records the pod subnet the node of a running cluster takes its pods' addresses from, on the stored cluster and
+     * nothing else of it, as a stale copy of the whole cluster would overwrite what others wrote since it was read.
+     *
+     * @return false when the cluster is gone, being deleted, or no longer runs the container {@code seen} did, in
+     *         which case nothing is written
+     */
+    boolean recordNodePodSubnet(String accountId, Cluster seen, String subnetId, List<String> prefixes) {
+        synchronized (clustersBeingDeleted) {
+            Cluster current = findClusterForAccount(accountId, clusterKey(seen)).orElse(null);
+            if (current == null || isClusterDeleting(accountId, current)
+                    || !Objects.equals(current.getContainerId(), seen.getContainerId())) {
+                return false;
+            }
+            current.setNodePodSubnetId(subnetId);
+            current.setNodePodSubnetPrefixes(prefixes == null ? null : new ArrayList<>(prefixes));
+            putClusterForAccount(accountId, current);
+            return true;
+        }
+    }
+
     private void saveClusterIfNotDeleting(String accountId, String clusterKey, Consumer<Cluster> mutator) {
         synchronized (clustersBeingDeleted) {
             Cluster current = findClusterForAccount(accountId, clusterKey).orElse(null);

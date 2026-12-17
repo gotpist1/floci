@@ -369,6 +369,8 @@ public class EksClusterManager
     private final Map<String, VpcLease> clusterVpcLeases = new ConcurrentHashMap<>();
     /** The IPv4 /28 prefixes leased for each cluster node's pods, by cluster resource name. */
     private final Map<String, List<String>> clusterPodPrefixes = new ConcurrentHashMap<>();
+    /** The prefixes leased from a cluster's pod subnet by this process, by cluster resource name. */
+    private final Map<String, List<String>> clusterPodSubnetLeases = new ConcurrentHashMap<>();
     /**
      * The k3s containers whose guest setup waits for their API server to answer, by container ID. On a cgroup v2
      * host, k3s moves the root cgroup's processes into {@code /init} and then enables the cgroup controllers, which
@@ -562,7 +564,14 @@ public class EksClusterManager
     private void releaseClusterVpcLease(Cluster cluster, String resourceName) {
         VpcLease lease = clusterVpcLeases.remove(resourceName);
         List<String> prefixes = clusterPodPrefixes.remove(resourceName);
+        clusterPodSubnetLeases.remove(resourceName);
         Ec2Service ec2 = ec2Service();
+        if (ec2 != null && cluster.getNodePodSubnetId() != null && cluster.getNodePodSubnetPrefixes() != null) {
+            cluster.getNodePodSubnetPrefixes().forEach(prefix -> ec2.releaseVpcPrefix(resolveClusterAccountId(cluster),
+                    clusterRegion(cluster), cluster.getNodePodSubnetId(), prefix));
+            cluster.setNodePodSubnetId(null);
+            cluster.setNodePodSubnetPrefixes(null);
+        }
         if (lease != null && ec2 != null) {
             ec2.releaseVpcPrivateIp(lease.accountId(), lease.region(), lease.subnetId(), lease.address());
             if (prefixes != null) {
@@ -570,6 +579,76 @@ public class EksClusterManager
                         prefix));
             }
         }
+    }
+
+    /**
+     * Whether the node of {@code cluster} runs the VPC pod network, whose pods may take addresses from a pod subnet:
+     * the setting is on, the node holds an address and prefixes in a Docker-backed subnet and its container is the
+     * one started with that network.
+     */
+    boolean runsVpcPodNetwork(Cluster cluster) {
+        return vpcPodNetwork(cluster, resolveClusterVpcLease(cluster), false) != null;
+    }
+
+    /** Whether this process holds the lease of exactly {@code prefixes} in the pod subnet of {@code cluster}. */
+    boolean holdsPodSubnetLease(Cluster cluster, List<String> prefixes) {
+        return prefixes.equals(clusterPodSubnetLeases.get(clusterResourceName(cluster)));
+    }
+
+    void holdPodSubnetLease(Cluster cluster, List<String> prefixes) {
+        clusterPodSubnetLeases.put(clusterResourceName(cluster), List.copyOf(prefixes));
+    }
+
+    void dropPodSubnetLease(Cluster cluster) {
+        clusterPodSubnetLeases.remove(clusterResourceName(cluster));
+    }
+
+    /**
+     * Whether the running node of {@code cluster} hands out the pod subnet prefixes of the record: the node's pod
+     * network configuration is what the node was started with, or what {@link #applyPodSubnetPrefixes} wrote, and
+     * a container restarted in place goes back to the one it was created with.
+     */
+    boolean podSubnetPrefixesApplied(Cluster cluster) {
+        VpcPodNetwork podNetwork = vpcPodNetwork(cluster, resolveClusterVpcLease(cluster), false);
+        if (podNetwork == null || cluster.getContainerId() == null || cluster.getNodePrivateIp() == null) {
+            return false;
+        }
+        ContainerExec.Result current = execInContainerSeparatingStderr(cluster.getContainerId(),
+                new String[]{"cat", POD_CNI_CONFIG_FILE}, 15);
+        return current.exitCode() == 0
+                && current.stdout().trim().equals(podNetwork.env(cluster.getNodePrivateIp()).get("FLOCI_POD_CNI_CONFIG"));
+    }
+
+    /**
+     * Makes the running node of {@code cluster} hand its pods addresses from the pod subnet prefixes the cluster
+     * record holds: its bridge answers for them, its pods' traffic leaves the VPC through the node, and the
+     * forwards of the link-local addresses take pods of the prefixes. Pods already running keep their addresses; those
+     * started from now on take the new ones, as on EKS when a NodeClass names pod subnets. The cluster's later starts
+     * do the same from the record.
+     */
+    boolean applyPodSubnetPrefixes(Cluster cluster) {
+        VpcLease lease = resolveClusterVpcLease(cluster);
+        VpcPodNetwork podNetwork = vpcPodNetwork(cluster, lease, false);
+        String containerId = cluster.getContainerId();
+        if (podNetwork == null || containerId == null || cluster.getNodePrivateIp() == null) {
+            return false;
+        }
+        List<String> command = new ArrayList<>(List.of("env"));
+        podNetwork.env(cluster.getNodePrivateIp()).forEach((key, value) -> command.add(key + "=" + value));
+        command.addAll(List.of("sh", "-c", VPC_POD_NETWORK_SETUP));
+        ContainerExec.Result applied = execInContainerForResult(containerId, command.toArray(String[]::new), 30);
+        if (applied.exitCode() != 0) {
+            LOG.warnv("Could not give the node of EKS cluster {0} its pod subnet prefixes: {1}", cluster.getName(),
+                    applied.summary());
+            return false;
+        }
+        configureLinkLocalMetadataEndpoint(cluster, containerId);
+        if (podIdentityForwardEnabled()) {
+            reconcilePodIdentityForward(cluster, containerId);
+        }
+        LOG.infov("The pods of EKS cluster {0} take addresses from {1}", cluster.getName(),
+                podNetwork.podSubnetPrefixes());
+        return true;
     }
 
     void setAddonService(EksAddonService addonService) {
@@ -2372,10 +2451,13 @@ public class EksClusterManager
      * and traffic from a prefix leaving the VPC takes the node's address, as the VPC CNI's SNAT gives it. It runs on
      * every start of the container, whose network namespace a restart rebuilds.
      */
-    static final List<String> VPC_POD_NETWORK_ENTRYPOINT = List.of("sh", "-c", String.join("\n",
+    static final String POD_CNI_CONFIG_FILE = "/etc/cni/net.d/10-floci-vpc.conflist";
+    static final String VPC_POD_NETWORK_SETUP = String.join("\n",
             "mkdir -p /opt/cni/bin /etc/cni/net.d",
             "for plugin in bridge host-local loopback portmap; do ln -sf /bin/cni /opt/cni/bin/$plugin; done",
-            "printf '%s' \"$FLOCI_POD_CNI_CONFIG\" > /etc/cni/net.d/10-floci-vpc.conflist",
+            // Written aside and moved, as containerd reads the directory while a pod sandbox is created.
+            "printf '%s' \"$FLOCI_POD_CNI_CONFIG\" > /etc/cni/net.d/.10-floci-vpc.conflist.tmp",
+            "mv -f /etc/cni/net.d/.10-floci-vpc.conflist.tmp /etc/cni/net.d/10-floci-vpc.conflist",
             "ip link add cni0 type bridge 2>/dev/null || true",
             "for gateway in $FLOCI_POD_GATEWAYS; do ip addr add \"$gateway\" dev cni0 2>/dev/null || true; done",
             "ip link set cni0 up",
@@ -2388,20 +2470,47 @@ public class EksClusterManager
             "  iptables -t nat -C POSTROUTING -s \"$prefix\" ! -d \"$FLOCI_VPC_CIDR\" -j MASQUERADE 2>/dev/null"
                     + " || iptables -t nat -A POSTROUTING -s \"$prefix\" ! -d \"$FLOCI_VPC_CIDR\" -j MASQUERADE",
             "done",
-            RSHARE_ENTRYPOINT.get(2)));
+            "for prefix in $FLOCI_POD_SUBNET_PREFIXES; do",
+            "  iptables -t nat -C POSTROUTING -d \"$prefix\" -j RETURN 2>/dev/null"
+                    + " || iptables -t nat -I POSTROUTING 1 -d \"$prefix\" -j RETURN",
+            "done",
+            // A pod subnet lies outside the VPC's Docker network, whose peers cannot answer its addresses: whatever
+            // leaves a pod there other than for the node's pods takes the node's address.
+            "for prefix in $FLOCI_POD_SUBNET_PREFIXES; do",
+            "  for peer in $FLOCI_POD_PREFIXES; do",
+            "    iptables -t nat -C POSTROUTING -s \"$prefix\" -d \"$peer\" -j RETURN 2>/dev/null"
+                    + " || iptables -t nat -I POSTROUTING 1 -s \"$prefix\" -d \"$peer\" -j RETURN",
+            "  done",
+            "  iptables -t nat -C POSTROUTING -s \"$prefix\" -j MASQUERADE 2>/dev/null"
+                    + " || iptables -t nat -A POSTROUTING -s \"$prefix\" -j MASQUERADE",
+            "done");
+
+    static final List<String> VPC_POD_NETWORK_ENTRYPOINT = List.of("sh", "-c",
+            VPC_POD_NETWORK_SETUP + "\n" + RSHARE_ENTRYPOINT.get(2));
 
     /** The VPC pod network a node runs: its VPC's range on the Docker network, and the prefixes its pods use. */
-    record VpcPodNetwork(String vpcCidr, List<String> prefixes) {
+    record VpcPodNetwork(String vpcCidr, List<String> prefixes, List<String> podSubnetPrefixes) {
 
-        /** What {@link #VPC_POD_NETWORK_ENTRYPOINT} reads, for a node at {@code nodeIp}. */
+        VpcPodNetwork(String vpcCidr, List<String> prefixes) {
+            this(vpcCidr, prefixes, List.of());
+        }
+
+        /**
+         * What {@link #VPC_POD_NETWORK_ENTRYPOINT} reads, for a node at {@code nodeIp}. Pods take addresses from
+         * {@code podSubnetPrefixes} when the node has any, as with VPC CNI custom networking, and from {@code prefixes}
+         * otherwise; the node answers for all of them, as pods started on the others keep their addresses.
+         */
         Map<String, String> env(String nodeIp) {
+            List<String> all = new ArrayList<>(prefixes);
+            all.addAll(podSubnetPrefixes);
             Map<String, String> env = new LinkedHashMap<>();
             env.put("FLOCI_NODE_IP", nodeIp);
             env.put("FLOCI_VPC_CIDR", vpcCidr);
-            env.put("FLOCI_POD_PREFIXES", String.join(" ", prefixes));
-            env.put("FLOCI_POD_GATEWAYS", prefixes.stream().map(prefix -> podGateway(prefix) + "/" + prefixLength(prefix))
+            env.put("FLOCI_POD_PREFIXES", String.join(" ", all));
+            env.put("FLOCI_POD_SUBNET_PREFIXES", String.join(" ", podSubnetPrefixes));
+            env.put("FLOCI_POD_GATEWAYS", all.stream().map(prefix -> podGateway(prefix) + "/" + prefixLength(prefix))
                     .collect(Collectors.joining(" ")));
-            env.put("FLOCI_POD_CNI_CONFIG", podCniConfig(prefixes));
+            env.put("FLOCI_POD_CNI_CONFIG", podCniConfig(podSubnetPrefixes.isEmpty() ? prefixes : podSubnetPrefixes));
             return env;
         }
 
@@ -2469,7 +2578,9 @@ public class EksClusterManager
             }
             return null;
         }
-        return new VpcPodNetwork(vpcCidr.get(), List.copyOf(cluster.getNodePodPrefixes()));
+        List<String> podSubnetPrefixes = cluster.getNodePodSubnetPrefixes();
+        return new VpcPodNetwork(vpcCidr.get(), List.copyOf(cluster.getNodePodPrefixes()),
+                podSubnetPrefixes == null ? List.of() : List.copyOf(podSubnetPrefixes));
     }
 
     private static String podNetworkLabel(VpcPodNetwork podNetwork) {
@@ -2567,7 +2678,12 @@ public class EksClusterManager
     /** Where pod traffic reaches the node from: its VPC prefixes on the VPC pod network, else k3s's pod CIDR. */
     private String podSourceCidrs(Cluster cluster) {
         VpcPodNetwork podNetwork = vpcPodNetwork(cluster, resolveClusterVpcLease(cluster), false);
-        return podNetwork == null ? cluster.getPodCidr() : String.join(",", podNetwork.prefixes());
+        if (podNetwork == null) {
+            return cluster.getPodCidr();
+        }
+        List<String> all = new ArrayList<>(podNetwork.prefixes());
+        all.addAll(podNetwork.podSubnetPrefixes());
+        return String.join(",", all);
     }
 
     /**

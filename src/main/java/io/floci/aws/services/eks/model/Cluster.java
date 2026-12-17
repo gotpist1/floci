@@ -136,6 +136,18 @@ public class Cluster {
     private List<String> nodePodPrefixes;
 
     /**
+     * The subnet of the NodeClass's {@code podSubnetSelectorTerms} the cluster node's pods take addresses from, and the
+     * IPv4 /28 prefixes leased there for them. Internal persisted metadata.
+     */
+    @JsonProperty("nodePodSubnetId")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String nodePodSubnetId;
+
+    @JsonProperty("nodePodSubnetPrefixes")
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private List<String> nodePodSubnetPrefixes;
+
+    /**
      * Caller-supplied k3s arguments passed at creation via reserved floci tags.
      * Internal persisted metadata omitted from AWS API responses.
      */
@@ -297,6 +309,12 @@ public class Cluster {
 
     public List<String> getNodePodPrefixes() { return nodePodPrefixes; }
     public void setNodePodPrefixes(List<String> nodePodPrefixes) { this.nodePodPrefixes = nodePodPrefixes; }
+    public String getNodePodSubnetId() { return nodePodSubnetId; }
+    public void setNodePodSubnetId(String nodePodSubnetId) { this.nodePodSubnetId = nodePodSubnetId; }
+    public List<String> getNodePodSubnetPrefixes() { return nodePodSubnetPrefixes; }
+    public void setNodePodSubnetPrefixes(List<String> nodePodSubnetPrefixes) {
+        this.nodePodSubnetPrefixes = nodePodSubnetPrefixes;
+    }
 
     public List<String> getClusterArgs() { return clusterArgs; }
     public void setClusterArgs(List<String> clusterArgs) { this.clusterArgs = clusterArgs; }
@@ -366,6 +384,8 @@ public class Cluster {
         c.nodePrivateIp = this.nodePrivateIp;
         c.nodeSubnetId = this.nodeSubnetId;
         c.nodePodPrefixes = this.nodePodPrefixes != null ? new ArrayList<>(this.nodePodPrefixes) : null;
+        c.nodePodSubnetId = this.nodePodSubnetId;
+        c.nodePodSubnetPrefixes = this.nodePodSubnetPrefixes != null ? new ArrayList<>(this.nodePodSubnetPrefixes) : null;
         c.clusterArgs = this.clusterArgs != null ? new ArrayList<>(this.clusterArgs) : null;
         c.defaultStorageClass = this.defaultStorageClass;
         c.joinedInstanceIds = this.joinedInstanceIds != null ? new ConcurrentHashMap<>(this.joinedInstanceIds) : null;
