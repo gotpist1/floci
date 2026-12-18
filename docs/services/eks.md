@@ -1180,6 +1180,46 @@ For simulated workers, Floci registers a Kubernetes `Node` matching AWS conventi
   instance is stopped isn't renewed, so it goes not Ready, as a stopped instance's node does on EKS.
 - **EC2 persistence**: The instance remains an authentic EC2 instance reported by `DescribeInstances`.
 
+### k3s agent workers
+
+An instance that joins a cluster, such as one of a self-managed node group's Auto Scaling group (its launch template's
+user data is a nodeadm `NodeConfig`), is by default a *synthetic* node: Floci registers a Ready Node object with the
+labels and taints of the user data, and no kubelet runs behind it, so a pod scheduled there never starts.
+
+With `FLOCI_SERVICES_EKS_WORKER_NODES=k3s-agent` Floci makes the instance a worker that runs pods. When the instance
+joins, Floci
+
+1. copies the `/bin` of the cluster's node into the instance's container (`/opt/k3s`): the `k3s` binary and the userland the
+   official image keeps beside it (containerd, runc, the CNI plugins, the iptables tools), and, with the ECR registry
+   mirror on, the node's `registries.yaml`,
+2. connects the container to the network the cluster node's k3s tunnels over (its network that is not a VPC's), as
+   the nodes of a k3s cluster need to reach one another there; the node reaches the agent over the VPC's network,
+3. moves the container's own processes into a child cgroup and enables the controllers on the root one (cgroup v2 lets
+   a cgroup that holds processes give none to the `kubepods` the kubelet creates), and starts `k3s agent` with the
+   `native` snapshotter (containerd's `overlayfs` cannot sit on the container's own overlay filesystem), joining with
+   the node's token, named and addressed as the instance's node (private DNS name, private IP, provider ID), labeled
+   and tainted as its user data says: `--node-labels` and `--register-with-taints` of `spec.kubelet.flags`, and
+   `registerWithTaints` of `spec.kubelet.config`.
+
+The agent registers its own node and runs its pods; Floci creates no Node object for it, and does not renew a lease or
+forge a Ready status for it: its kubelet does. Terminating the instance stops the agent with its container; its node
+stays in the cluster, `NotReady`, as a synthetic node does. An instance whose agent runs already, as on a replay after a
+restart, is left as it is. An instance whose container is not up yet fails the join, and the join is tried again. An
+agent that ends at once is reported with the end of its log (`/var/log/k3s-agent.log` in the instance). A label of the
+`kubernetes.io` or `k8s.io` namespaces that a kubelet refuses is left out, with a warning.
+
+Requirements and limits:
+
+- `FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES=true`: a kubelet needs a privileged container, which an instance gets
+  only when security-group enforcement is off ([EC2](ec2.md#instance-execution-model)).
+- `FLOCI_SERVICES_EKS_VPC_POD_NETWORK` must be off, and Floci refuses to start otherwise: with it on, the pod addresses,
+  bridge and ARP answers are the cluster node's alone, and a worker has none of them. Pods of the workers use k3s's
+  flannel network.
+- An EKS Auto Mode instance keeps its synthetic node.
+- The agent and its kubelet run inside the instance's container, under the memory limit of its instance type: a very
+  small type (`t3.nano`) leaves them too little.
+- The instance's image only needs a shell, `mkdir`, `tr`, `grep` and `sed`; everything else comes with the copy of the node's `/bin`. About 230 MB are copied into each instance.
+
 ### Guest kubelet registration
 
 For custom images that run kubelet, set `kubeletRegistersNode: true` in the
@@ -1217,6 +1257,7 @@ since its kubelet needs a privileged instance container (see
 | `FLOCI_SERVICES_EKS_DOCKER_NETWORK` | *(unset)* | Docker network for k3s containers (falls back to the global `FLOCI_DOCKER_NETWORK`, then Floci's own network) |
 | `FLOCI_SERVICES_EKS_KEEP_RUNNING_ON_SHUTDOWN` | `false` | Leave k3s containers running after Floci stops |
 | `FLOCI_SERVICES_EKS_CONTROL_PLANE_RUNS_PODS_WITHOUT_NODES` | `true` | Run user pods on the k3s node of a cluster with no managed node group and no Auto Mode compute; `false` leaves them `Pending`, as EKS does (see [Control plane](#control-plane)) |
+| `FLOCI_SERVICES_EKS_WORKER_NODES` | `synthetic` | How an instance that joins a cluster becomes a node: `synthetic` registers a Node object with no kubelet behind it, `k3s-agent` runs a k3s agent in its container, so its pods run (see [k3s agent workers](#k3s-agent-workers)) |
 | `FLOCI_SERVICES_EKS_ENDPOINT_MODE` | `host` | `describe-cluster` endpoint: `host` (`localhost:<hostPort>`) or `network` (container DNS) |
 | `FLOCI_SERVICES_EKS_ENDPOINT_HOST` | _(unset)_ | Hostname or IP address `host` mode advertises instead of `localhost`, for clients on other machines. Added to the k3s certificate as a SAN when the cluster's container is created |
 | `FLOCI_SERVICES_EKS_IAM_AUTH_WEBHOOK` | `true` | Wire a token-auth webhook into k3s so `aws eks get-token` works |

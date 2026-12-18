@@ -2,6 +2,7 @@ package io.floci.aws.services.eks;
 
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.api.async.ResultCallback;
+import com.github.dockerjava.api.command.ConnectToNetworkCmd;
 import com.github.dockerjava.api.command.CopyArchiveToContainerCmd;
 import com.github.dockerjava.api.command.ExecCreateCmd;
 import com.github.dockerjava.api.command.ExecCreateCmdResponse;
@@ -118,6 +119,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -6092,6 +6095,7 @@ class EksClusterManagerTest {
 
         private EksClusterManager manager;
         private EmulatorConfig config;
+        private ContainerLifecycleManager joinedLifecycleManager;
 
         @BeforeEach
         void setUp() {
@@ -6102,8 +6106,9 @@ class EksClusterManagerTest {
             EmulatorConfig.Ec2ServiceConfig ec2 = Mockito.mock(EmulatorConfig.Ec2ServiceConfig.class);
             when(services.ec2()).thenReturn(ec2);
             when(ec2.imageCatalogPath()).thenReturn(Optional.of("src/test/resources/ec2/kubelet-image-catalog.yaml"));
+            joinedLifecycleManager = Mockito.mock(ContainerLifecycleManager.class);
             manager = Mockito.spy(new EksClusterManager(Mockito.mock(ContainerBuilder.class),
-                    Mockito.mock(ContainerLifecycleManager.class), Mockito.mock(ContainerDetector.class),
+                    joinedLifecycleManager, Mockito.mock(ContainerDetector.class),
                     Mockito.mock(PortAllocator.class), Mockito.mock(DockerHostResolver.class),
                     Mockito.mock(EcrRegistryManager.class), config, new RegionResolver("us-east-1", "000000000000"),
                     Mockito.mock(Ec2MetadataServer.class), Mockito.mock(EksOidcService.class),
@@ -6593,6 +6598,265 @@ class EksClusterManagerTest {
             return "{\"metadata\":{\"name\":\"" + name + "\",\"uid\":\"" + uid + "\"},\"status\":{\"conditions\":["
                     + "{\"type\":\"MemoryPressure\",\"status\":\"False\"},{\"type\":\"Ready\",\"status\":\""
                     + ready + "\"}]}}";
+        }
+
+        private static final String NODE_CONFIG = """
+                ---
+                apiVersion: node.eks.aws/v1alpha1
+                kind: NodeConfig
+                spec:
+                  cluster:
+                    name: agent-cluster
+                  kubelet:
+                    flags:
+                      - --node-labels=node-type=stateful
+                    config:
+                      registerWithTaints:
+                        - key: dedicated
+                          value: stateful
+                          effect: NoSchedule
+                """;
+
+        private Instance workerInstance() {
+            Instance inst = createInstance("i-agent", "us-west-2a", "m5.large", "x86_64", "10.0.1.60");
+            inst.setImageId("ami-0abcdef1234567891");
+            inst.setDockerContainerId("worker-container");
+            inst.setUserData(NODE_CONFIG);
+            return inst;
+        }
+
+        /** The commands run in each container, in order; the answers are what a node and an instance give. */
+        private Map<String, List<String>> answerExecs(int runningAnswerAfter, String logTail) {
+            Map<String, List<String>> commands = new ConcurrentHashMap<>();
+            AtomicInteger running = new AtomicInteger();
+            doAnswer(invocation -> {
+                String container = invocation.getArgument(0);
+                String[] command = invocation.getArgument(1);
+                String line = String.join(" ", command);
+                commands.computeIfAbsent(container, k -> new CopyOnWriteArrayList<>()).add(line);
+                if (line.contains("/proc/[0-9]*/cmdline")) {
+                    return new ContainerExec.Result(running.incrementAndGet() > runningAnswerAfter ? 0L : 1L, "", "", false);
+                }
+                if (line.startsWith("sh -c test -f")) {
+                    return new ContainerExec.Result(1L, "", "", false);
+                }
+                if (line.startsWith("cat /var/lib/rancher/k3s/server/node-token")) {
+                    return new ContainerExec.Result(0L, "K10abc::server:def\n", "", false);
+                }
+                if (line.startsWith("sh -c tail")) {
+                    return new ContainerExec.Result(0L, logTail, "", false);
+                }
+                return new ContainerExec.Result(0L, "", "", false);
+            }).when(manager).execInContainerForResult(anyString(), any(), anyInt());
+            return commands;
+        }
+
+        private ConnectToNetworkCmd connectCmd;
+
+        private static ContainerNetwork networkAt(String ip) {
+            ContainerNetwork network = Mockito.mock(ContainerNetwork.class);
+            when(network.getIpAddress()).thenReturn(ip);
+            return network;
+        }
+
+        private DockerClient dockerWithNetworks() {
+            DockerClient docker = Mockito.mock(DockerClient.class, Mockito.RETURNS_DEEP_STUBS);
+            when(joinedLifecycleManager.getDockerClient()).thenReturn(docker);
+            when(docker.inspectContainerCmd("worker-container").exec().getHostConfig().getPrivileged()).thenReturn(true);
+            ContainerNetwork serverVpc = networkAt("10.71.1.10");
+            ContainerNetwork serverFlannel = networkAt("172.18.0.5");
+            ContainerNetwork workerVpc = networkAt("10.71.1.60");
+            ContainerNetwork workerFlannel = networkAt("172.18.0.9");
+            Map<String, ContainerNetwork> beforeConnect = Map.of("floci-aws-vpc-4566-us-west-2-vpc-1", workerVpc);
+            Map<String, ContainerNetwork> afterConnect = Map.of("floci-aws-vpc-4566-us-west-2-vpc-1", workerVpc,
+                    "floci-net", workerFlannel);
+            when(docker.inspectContainerCmd("server-container").exec().getNetworkSettings().getNetworks()).thenReturn(Map.of(
+                    "floci-aws-vpc-4566-us-west-2-vpc-1", serverVpc, "floci-net", serverFlannel));
+            when(docker.inspectContainerCmd("worker-container").exec().getNetworkSettings().getNetworks())
+                    .thenReturn(beforeConnect, afterConnect);
+            when(docker.copyArchiveFromContainerCmd("server-container", "/bin/.").exec())
+                    .thenReturn(new ByteArrayInputStream(new byte[]{1, 2, 3}));
+            CopyArchiveToContainerCmd copy = Mockito.mock(CopyArchiveToContainerCmd.class, Mockito.RETURNS_SELF);
+            when(docker.copyArchiveToContainerCmd(anyString())).thenReturn(copy);
+            connectCmd = Mockito.mock(ConnectToNetworkCmd.class, Mockito.RETURNS_SELF);
+            when(docker.connectToNetworkCmd()).thenReturn(connectCmd);
+            // what the test verifies is what the code under test does, not this setup
+            Mockito.clearInvocations(docker);
+            return docker;
+        }
+
+        @Test
+        void withK3sAgentWorkersAnInstanceThatJoinsGetsAnAgentAndNoSyntheticNode() throws Exception {
+            when(config.services().eks().workerNodes()).thenReturn("k3s-agent");
+            Cluster cluster = clusterNamed("agent-cluster", "server-container");
+            Instance inst = workerInstance();
+            Mockito.doNothing().when(manager).startK3sAgentWorker(any(), anyString(), any());
+
+            manager.joinInstance(cluster, inst);
+
+            verify(manager).startK3sAgentWorker(cluster, "server-container", inst);
+            verify(manager, never()).execInContainerForResult(anyString(), any(), anyInt());
+            assertTrue(manager.isInstanceJoined(cluster, "i-agent"));
+        }
+
+        @Test
+        void anAutoModeInstanceKeepsItsSyntheticNodeWithK3sAgentWorkers() throws Exception {
+            when(config.services().eks().workerNodes()).thenReturn("k3s-agent");
+            Cluster cluster = clusterNamed("agent-cluster", "server-container");
+            Instance inst = workerInstance();
+            inst.setTags(List.of(new Tag(EksAutoModeCompute.MANAGED_LAUNCH_TAG, EksAutoModeCompute.MANAGED_LAUNCH)));
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(manager)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+
+            manager.joinInstance(cluster, inst);
+
+            verify(manager, never()).startK3sAgentWorker(any(), anyString(), any());
+            verify(manager, atLeastOnce()).execInContainerForResult(eq("server-container"), any(), anyInt());
+        }
+
+        @Test
+        void withoutK3sAgentWorkersTheNodeIsSyntheticAsBefore() throws Exception {
+            when(config.services().eks().workerNodes()).thenReturn("synthetic");
+            Cluster cluster = clusterNamed("agent-cluster", "server-container");
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(manager)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+
+            manager.joinInstance(cluster, workerInstance());
+
+            verify(manager, never()).startK3sAgentWorker(any(), anyString(), any());
+            verify(manager, atLeastOnce()).execInContainerForResult(eq("server-container"), any(), anyInt());
+        }
+
+        @Test
+        void anAgentThatCannotStartFailsTheJoinAndLeavesTheInstanceUnjoined() throws Exception {
+            when(config.services().eks().workerNodes()).thenReturn("k3s-agent");
+            Cluster cluster = clusterNamed("agent-cluster", "server-container");
+            Instance inst = workerInstance();
+            Mockito.doThrow(new IllegalStateException("no token")).when(manager).startK3sAgentWorker(any(), anyString(), any());
+
+            assertThrows(IllegalStateException.class, () -> manager.joinInstance(cluster, inst));
+
+            assertFalse(manager.isInstanceJoined(cluster, "i-agent"));
+        }
+
+        @Test
+        void theAgentIsStartedInTheInstanceWithTheNodesTokenOnTheNodesNetworkWithTheLabelsAndTaintsOfItsUserData() throws Exception {
+            DockerClient docker = dockerWithNetworks();
+            Map<String, List<String>> commands = answerExecs(1, "");
+            Mockito.doNothing().when(manager).awaitK3sAgentSettle();
+            Cluster cluster = clusterNamed("agent-cluster", "server-container");
+
+            manager.startK3sAgentWorker(cluster, "server-container", workerInstance());
+
+            List<String> inWorker = commands.get("worker-container");
+            String start = inWorker.stream().filter(c -> c.contains("nohup")).findFirst().orElseThrow();
+            assertTrue(start.contains("K3S_TOKEN='K10abc::server:def'"), start);
+            assertTrue(start.contains("--server 'https://172.18.0.5:6443'"), start);
+            assertTrue(start.contains("--snapshotter native"), start);
+            assertTrue(start.contains("--node-ip '10.0.1.60'"), start);
+            assertTrue(start.contains("--node-label 'node-type=stateful'"), start);
+            assertTrue(start.contains("--node-label 'topology.kubernetes.io/zone=us-west-2a'"), start);
+            assertTrue(start.contains("'--kubelet-arg=provider-id=aws:///us-west-2a/i-agent'"), start);
+            assertTrue(start.contains("'--kubelet-arg=register-with-taints=dedicated=stateful:NoSchedule'"), start);
+            // the token is read from the cluster's node, and not copied around anywhere else
+            assertEquals(List.of("cat /var/lib/rancher/k3s/server/node-token"), commands.get("server-container"));
+            verify(connectCmd).withContainerId("worker-container");
+            verify(connectCmd).withNetworkId("floci-net");
+            verify(connectCmd).exec();
+            verify(docker).copyArchiveFromContainerCmd("server-container", "/bin/.");
+            verify(docker, atLeastOnce()).copyArchiveToContainerCmd("worker-container");
+            // the copy is marked complete before the agent starts, and the userland is copied whole
+            assertTrue(inWorker.indexOf("sh -c touch /opt/k3s/.copied") >= 0
+                    && inWorker.indexOf("sh -c touch /opt/k3s/.copied") < inWorker.indexOf(start), inWorker.toString());
+        }
+
+        @Test
+        void aLabelOfARestrictedNamespaceIsLeftOutOfTheAgentsLabels() throws Exception {
+            dockerWithNetworks();
+            Map<String, List<String>> commands = answerExecs(1, "");
+            Mockito.doNothing().when(manager).awaitK3sAgentSettle();
+            Instance inst = workerInstance();
+            inst.setUserData(NODE_CONFIG.replace("--node-labels=node-type=stateful",
+                    "--node-labels=node-type=stateful,node-role.kubernetes.io/worker=true"));
+
+            manager.startK3sAgentWorker(clusterNamed("agent-cluster", "server-container"), "server-container", inst);
+
+            String start = commands.get("worker-container").stream().filter(c -> c.contains("nohup")).findFirst().orElseThrow();
+            assertTrue(start.contains("--node-label 'node-type=stateful'"), start);
+            assertFalse(start.contains("node-role.kubernetes.io"), start);
+        }
+
+        @Test
+        void anInstanceContainerThatIsNotPrivilegedIsReportedBeforeAnythingIsCopied() throws Exception {
+            DockerClient docker = dockerWithNetworks();
+            when(docker.inspectContainerCmd("worker-container").exec().getHostConfig().getPrivileged()).thenReturn(false);
+            answerExecs(1, "");
+
+            IllegalStateException failed = assertThrows(IllegalStateException.class, () -> manager.startK3sAgentWorker(
+                    clusterNamed("agent-cluster", "server-container"), "server-container", workerInstance()));
+
+            assertTrue(failed.getMessage().contains("ALLOW_PRIVILEGED_INSTANCES"), failed.getMessage());
+            verify(docker, never()).copyArchiveFromContainerCmd(anyString(), anyString());
+        }
+
+        @Test
+        void withMockedEc2TheNodeIsSyntheticAndAnAgentNodeIsNotRenewedByFloci() throws Exception {
+            when(config.services().eks().workerNodes()).thenReturn("k3s-agent");
+            Cluster cluster = clusterNamed("agent-cluster", "server-container");
+            Instance agent = workerInstance();
+            assertTrue(manager.runsK3sAgent(agent));
+            Mockito.doNothing().when(manager).startK3sAgentWorker(any(), anyString(), any());
+            doReturn(new ContainerExec.Result(0L, "", "", false)).when(manager)
+                    .execInContainerForResult(anyString(), any(), anyInt());
+            manager.joinInstance(cluster, agent);
+            Mockito.clearInvocations(manager);
+            doReturn(true).when(manager).running(any(), anyString(), any());
+
+            manager.renewRegisteredNodes(cluster);
+
+            // a real kubelet renews its own lease and posts its own status: Floci neither forges one nor asks for the nodes
+            verify(manager, never()).execInContainerForResult(anyString(), any(), anyInt());
+
+            when(config.services().ec2().mock()).thenReturn(true);
+            assertFalse(manager.runsK3sAgent(workerInstance()));
+        }
+
+        @Test
+        void anInstanceWhoseAgentRunsAlreadyIsLeftAsItIs() throws Exception {
+            DockerClient docker = dockerWithNetworks();
+            Map<String, List<String>> commands = answerExecs(0, "");
+
+            manager.startK3sAgentWorker(clusterNamed("agent-cluster", "server-container"), "server-container", workerInstance());
+
+            assertEquals(1, commands.get("worker-container").size());
+            assertFalse(commands.containsKey("server-container"));
+            verify(docker, never()).copyArchiveFromContainerCmd(anyString(), anyString());
+        }
+
+        @Test
+        void anAgentThatEndsAtOnceIsReportedWithWhatItLogged() throws Exception {
+            dockerWithNetworks();
+            answerExecs(Integer.MAX_VALUE, "operation not permitted");
+            Mockito.doNothing().when(manager).awaitK3sAgentSettle();
+
+            IllegalStateException failed = assertThrows(IllegalStateException.class, () -> manager.startK3sAgentWorker(
+                    clusterNamed("agent-cluster", "server-container"), "server-container", workerInstance()));
+
+            assertTrue(failed.getMessage().contains("ended at once"), failed.getMessage());
+            assertTrue(failed.getMessage().contains("operation not permitted"), failed.getMessage());
+        }
+
+        @Test
+        void anInstanceWhoseContainerIsNotUpYetFailsTheJoinSoThePollerTriesAgain() throws Exception {
+            when(config.services().eks().workerNodes()).thenReturn("k3s-agent");
+            Instance inst = workerInstance();
+            inst.setDockerContainerId(null);
+            Cluster cluster = clusterNamed("agent-cluster", "server-container");
+
+            assertThrows(IllegalStateException.class, () -> manager.joinInstance(cluster, inst));
+
+            assertFalse(manager.isInstanceJoined(cluster, "i-agent"));
+            verify(manager, never()).execInContainerForResult(anyString(), any(), anyInt());
         }
 
         private Instance createInstance(String id, String zone, String type, String arch, String ip) {

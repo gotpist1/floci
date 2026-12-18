@@ -35,6 +35,47 @@ class EksBootstrapUserDataTest {
         assertEquals("mime-nodeadm-cluster", EksBootstrapUserData.extractClusterName(mime).orElse(null));
     }
 
+    @Test
+    void readsTheTaintsOfTheKubeletConfigAsWellAsTheTaintFlag() {
+        String mime = """
+                MIME-Version: 1.0
+                Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+                --BOUNDARY
+                Content-Type: application/node.eks.aws
+
+                ---
+                apiVersion: node.eks.aws/v1alpha1
+                kind: NodeConfig
+                spec:
+                  cluster:
+                    name: c
+                  kubelet:
+                    flags:
+                      - --node-labels=node-type=stateful
+                      - --register-with-taints=flag-taint:NoSchedule
+                    config:
+                      registerWithTaints:
+                        - key: dedicated
+                          value: stateful
+                          effect: NoSchedule
+                        - key: bare
+                          effect: NoExecute
+                        - key: no-effect
+                        - key: bad-effect
+                          effect: Evict
+                        - key: flag-taint
+                          effect: NoSchedule
+
+                --BOUNDARY--
+                """;
+
+        assertEquals(Map.of("node-type", "stateful"), EksBootstrapUserData.nodeLabels(mime));
+        assertEquals(List.of(Map.of("key", "flag-taint", "value", "", "effect", "NoSchedule"),
+                Map.of("key", "dedicated", "value", "stateful", "effect", "NoSchedule"),
+                Map.of("key", "bare", "value", "", "effect", "NoExecute")), EksBootstrapUserData.registerWithTaints(mime));
+    }
+
     /** A kubelet's --node-labels and --register-with-taints flags, merged over every NodeConfig, MIME parts included. */
     @Test
     void readsTheKubeletLabelAndTaintFlagsOfEveryNodeConfig() {

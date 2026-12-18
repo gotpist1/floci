@@ -14,6 +14,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,6 +28,8 @@ import java.util.Set;
 public final class EksBootstrapUserData {
 
     private static final ObjectMapper YAML_MAPPER = JacksonConfig.yamlMapper();
+
+    private static final Set<String> TAINT_EFFECTS = Set.of("NoSchedule", "PreferNoSchedule", "NoExecute");
 
     private static final Set<String> FLAGS_WITH_ARG = Set.of(
             "--b64-cluster-ca", "--apiserver-endpoint", "--kubelet-extra-args",
@@ -100,9 +103,10 @@ public final class EksBootstrapUserData {
     }
 
     /**
-     * The taints a nodeadm {@code NodeConfig} in the user data registers the node with through its kubelet's
-     * {@code --register-with-taints} flag ({@code key[=value]:Effect}), as {@code key}, {@code value} and
-     * {@code effect}; empty without one.
+     * The taints a nodeadm {@code NodeConfig} in the user data registers the node with: through its kubelet's
+     * {@code --register-with-taints} flag ({@code key[=value]:Effect}), or through the {@code registerWithTaints} list
+     * of its {@code spec.kubelet.config} (the kubelet's own configuration, with {@code key}, {@code value} and
+     * {@code effect} each), as {@code key}, {@code value} and {@code effect}; empty without one.
      */
     public static List<Map<String, String>> registerWithTaints(String userData) {
         List<Map<String, String>> taints = new ArrayList<>();
@@ -121,6 +125,26 @@ public final class EksBootstrapUserData {
                 taints.add(taint);
             }
         }
+        if (userData == null || userData.isBlank()) {
+            return taints;
+        }
+        for (JsonNode root : nodeConfigs(userData)) {
+            for (JsonNode entry : root.path("spec").path("kubelet").path("config").path("registerWithTaints")) {
+                String key = JsonNodes.asText(entry.path("key")).strip();
+                String effect = JsonNodes.asText(entry.path("effect")).strip();
+                if (key.isEmpty() || !TAINT_EFFECTS.contains(effect)) {
+                    continue;
+                }
+                Map<String, String> taint = new LinkedHashMap<>();
+                taint.put("key", key);
+                taint.put("value", JsonNodes.asText(entry.path("value")).strip());
+                taint.put("effect", effect);
+                taints.add(taint);
+            }
+        }
+        // a taint the flag and the config both name is one: the API server refuses a key and effect twice
+        Set<String> seen = new HashSet<>();
+        taints.removeIf(taint -> !seen.add(taint.get("key") + ":" + taint.get("effect")));
         return taints;
     }
 

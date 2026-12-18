@@ -442,6 +442,7 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
                     prunedInstanceIds.add(instId);
                 } else {
                     try {
+                        LOG.debugv("Joining instance {0} to EKS cluster {1}", instId, cluster.getName());
                         clusterManager.joinInstance(cluster, inst);
                     } catch (Exception e) {
                         LOG.warnv("Failed to re-join instance {0} on restore of cluster {1}: {2}",
@@ -2060,8 +2061,9 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
 
     @Override
     public void onInstanceLaunched(String accountId, String region, Instance instance) {
-        extractInstanceClusterName(instance).ifPresent(name ->
+        extractInstanceClusterName(instance).ifPresentOrElse(name ->
                 RequestScopes.runAs(accountId, region, () -> {
+                    LOG.debugv("Instance {0} names EKS cluster {1}: recording its join", instance.getInstanceId(), name);
                     try {
                         Cluster cluster = describeCluster(name);
                         validateInstanceRegion(cluster, instance);
@@ -2074,7 +2076,7 @@ public class EksService implements TagHandler, ResourceProvider, Ec2InstanceLaun
                         LOG.warnv("Failed to join instance {0} to cluster {1}: {2}",
                                 instance.getInstanceId(), name, e.getMessage());
                     }
-                }));
+                }), () -> LOG.debugv("Instance {0} names no EKS cluster in its user data", instance != null ? instance.getInstanceId() : null));
     }
 
     private Optional<String> extractInstanceClusterName(Instance instance) {

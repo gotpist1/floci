@@ -4871,6 +4871,19 @@ public interface EmulatorConfig extends FlociCoreConfig {
         boolean controlPlaneRunsPodsWithoutNodes();
 
         /**
+         * How an instance that joins a cluster as a node, such as one of a self-managed node group's Auto Scaling
+         * group, becomes a Kubernetes node. Env: {@code FLOCI_SERVICES_EKS_WORKER_NODES}
+         *
+         * <p>{@code synthetic} (the default): Floci registers a Node object for it, Ready and with its labels, but no
+         * kubelet runs behind it, so a pod scheduled there never starts. {@code k3s-agent}: Floci starts a k3s agent in
+         * the instance's container, which registers the node itself and runs its pods. It needs
+         * {@code FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES=true}, and k3s's own pod network
+         * ({@code FLOCI_SERVICES_EKS_VPC_POD_NETWORK} off), which an agent shares with the cluster's node.
+         */
+        @WithDefault("synthetic")
+        String workerNodes();
+
+        /**
          * Controls the endpoint that {@code describe-cluster} returns in real mode:
          * <ul>
          *   <li>{@code host} (default) — {@code https://localhost:<hostPort>}, reachable from the
