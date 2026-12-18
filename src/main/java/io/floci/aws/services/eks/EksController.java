@@ -391,6 +391,9 @@ public class EksController {
         if (isPodIdentityAgent(addon)) {
             clusterManager.podIdentityAgentChanged(cluster);
         }
+        if (isVpcCni(addon)) {
+            clusterManager.vpcCniChanged(cluster);
+        }
         return Response.ok(Map.of("addon", addon)).build();
     }
 
@@ -541,6 +544,9 @@ public class EksController {
         if (isPodIdentityAgent(addon) && !Boolean.TRUE.equals(preserve)) {
             clusterManager.podIdentityAgentChanged(cluster);
         }
+        if (isVpcCni(addon) && !Boolean.TRUE.equals(preserve)) {
+            clusterManager.vpcCniChanged(cluster);
+        }
         return Response.ok(Map.of("addon", addon)).build();
     }
 
@@ -624,6 +630,10 @@ public class EksController {
         Cluster cluster = eksService.requireClusterInRequestRegion(name);
         PodIdentityAssociation association = podIdentityAssociations.delete(cluster, associationId);
         return Response.ok(Map.of("association", association)).build();
+    }
+
+    private static boolean isVpcCni(Addon addon) {
+        return EksClusterManager.VPC_CNI_ADDON.equalsIgnoreCase(addon.addonName());
     }
 
     private static boolean isPodIdentityAgent(Addon addon) {
