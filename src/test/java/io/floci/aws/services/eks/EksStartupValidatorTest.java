@@ -55,12 +55,63 @@ class EksStartupValidatorTest {
         assertDoesNotThrow(() -> vpcPodNetworkValidator(false, 0).onStart(new StartupEvent()));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"synthetic", "k3s-agent"})
+    void aKnownWorkerNodesModeIsAccepted(String mode) {
+        assertDoesNotThrow(() -> workerNodesValidator(mode, false).onStart(new StartupEvent()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "k3s", "kubelet", "K3S-AGENT"})
+    void anUnknownWorkerNodesModeIsRejected(String mode) {
+        EksStartupValidator validator = workerNodesValidator(mode, false);
+        IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+                () -> validator.onStart(new StartupEvent()));
+        assertTrue(refused.getMessage().contains("floci.services.eks.worker-nodes"), refused.getMessage());
+    }
+
+    @Test
+    void k3sAgentWorkersAreRefusedWithTheVpcPodNetworkOn() {
+        EksStartupValidator validator = workerNodesValidator("k3s-agent", true);
+        IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+                () -> validator.onStart(new StartupEvent()));
+        assertTrue(refused.getMessage().contains("vpc-pod-network"), refused.getMessage());
+        assertDoesNotThrow(() -> workerNodesValidator("synthetic", true).onStart(new StartupEvent()));
+    }
+
+    @Test
+    void k3sAgentWorkersAreRefusedWithoutPrivilegedInstances() {
+        EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(config.services().eks().endpointHost()).thenReturn(Optional.empty());
+        when(config.services().eks().enabled()).thenReturn(true);
+        when(config.services().eks().vpcPodPrefixes()).thenReturn(2);
+        when(config.services().eks().workerNodes()).thenReturn("k3s-agent");
+        when(config.services().ec2().allowPrivilegedInstances()).thenReturn(false);
+
+        IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+                () -> new EksStartupValidator(config).onStart(new StartupEvent()));
+
+        assertTrue(refused.getMessage().contains("allow-privileged-instances"), refused.getMessage());
+    }
+
+    private static EksStartupValidator workerNodesValidator(String mode, boolean vpcPodNetwork) {
+        EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
+        when(config.services().ec2().allowPrivilegedInstances()).thenReturn(true);
+        when(config.services().eks().endpointHost()).thenReturn(Optional.empty());
+        when(config.services().eks().enabled()).thenReturn(true);
+        when(config.services().eks().vpcPodNetwork()).thenReturn(vpcPodNetwork);
+        when(config.services().eks().vpcPodPrefixes()).thenReturn(2);
+        when(config.services().eks().workerNodes()).thenReturn(mode);
+        return new EksStartupValidator(config);
+    }
+
     private static EksStartupValidator vpcPodNetworkValidator(boolean vpcPodNetwork, int prefixes) {
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         when(config.services().eks().endpointHost()).thenReturn(Optional.empty());
         when(config.services().eks().enabled()).thenReturn(true);
         when(config.services().eks().vpcPodNetwork()).thenReturn(vpcPodNetwork);
         when(config.services().eks().vpcPodPrefixes()).thenReturn(prefixes);
+        when(config.services().eks().workerNodes()).thenReturn("synthetic");
         return new EksStartupValidator(config);
     }
 
@@ -73,6 +124,7 @@ class EksStartupValidatorTest {
         when(config.services().eks().endpointHost()).thenReturn(endpointHost);
         when(config.services().eks().enabled()).thenReturn(enabled);
         when(config.services().eks().mock()).thenReturn(mock);
+        when(config.services().eks().workerNodes()).thenReturn("synthetic");
         return new EksStartupValidator(config);
     }
 }

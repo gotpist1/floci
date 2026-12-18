@@ -157,6 +157,8 @@ public class EksClusterManager
     /** A kubelet's node Lease duration, its {@code nodeLeaseDurationSeconds} default. */
     static final int NODE_LEASE_DURATION_SECONDS = 40;
     private static final int K3S_API_SERVER_PORT = 6443;
+    /** How long a started k3s agent is given before it is checked to still run. */
+    static final long K3S_AGENT_SETTLE_MILLIS = 4000;
     private static final String K3S_CLIENT_CA_PATH = "/var/lib/rancher/k3s/server/tls/client-ca.crt";
     static final String DEFAULT_NODE_INSTANCE_TYPE = "m5.large";
     /** The tag naming the cluster, on the cluster's node and on its node groups' Auto Scaling groups. */
@@ -5185,7 +5187,12 @@ public class EksClusterManager
 
         String containerId = cluster.getContainerId();
         // A node whose API has not answered yet is registered by finalizeCluster, as one with no container is.
-        if (containerId != null && !containerId.isBlank() && guestReachable(containerId)) {
+        boolean nodeAnswers = containerId != null && !containerId.isBlank() && guestReachable(containerId);
+        if (!nodeAnswers) {
+            LOG.debugv("Instance {0} joins EKS cluster {1} without a node for now: its cluster node is not answering yet",
+                    instance.getInstanceId(), cluster.getName());
+        }
+        if (nodeAnswers) {
             try {
                 registerNodeInCluster(cluster, containerId, instance);
             } catch (NodeRegistrationFailure e) {
@@ -5323,7 +5330,8 @@ public class EksClusterManager
         Map<String, Instance> renewed = new LinkedHashMap<>();
         for (Instance instance : getJoinedInstances(cluster)) {
             String region = instance.getRegion() != null ? instance.getRegion() : clusterRegion(cluster);
-            if (!kubeletRegistersNode(instance) && running(cluster, region, instance)) {
+            // a real kubelet (a guest's, or a k3s agent's) posts its own status and renews its own lease
+            if (!kubeletRegistersNode(instance) && !runsK3sAgent(instance) && running(cluster, region, instance)) {
                 renewed.put(deriveInstanceNodeName(instance, region), instance);
             }
         }
@@ -5401,7 +5409,7 @@ public class EksClusterManager
     }
 
     /** Whether the joined instance is running, as EC2 has it now. */
-    private boolean running(Cluster cluster, String region, Instance instance) {
+    boolean running(Cluster cluster, String region, Instance instance) {
         Ec2Service ec2 = ec2Service();
         Instance current = ec2 == null ? instance : ec2.findInstanceForAccount(resolveClusterAccountId(cluster),
                 region, instance.getInstanceId()).orElse(null);
@@ -5421,6 +5429,128 @@ public class EksClusterManager
                 .map(image -> Boolean.TRUE.equals(image.kubeletRegistersNode)).orElse(false);
     }
 
+    /** Whether instances that join a cluster run a k3s agent ({@code floci.services.eks.worker-nodes}). */
+    boolean k3sAgentWorkers() {
+        return EksK3sAgent.K3S_AGENT.equals(config.services().eks().workerNodes());
+    }
+
+    /**
+     * Whether the instance's node is one its own k3s agent registers: any instance but EKS Auto Mode's (those keep their
+     * synthetic node), unless EC2 is mocked, where no instance has a container to run an agent in and each gets the
+     * synthetic node.
+     */
+    boolean runsK3sAgent(Instance instance) {
+        return k3sAgentWorkers() && !autoModeInstance(instance) && !config.services().ec2().mock();
+    }
+
+    /**
+     * Makes the instance a real worker node: its container gets the cluster node's {@code k3s}, the registry mirror the
+     * node has, and a way to reach the node on the network the node's pod network runs over, and then a k3s agent that
+     * joins the cluster with the node's token. The agent registers the node, with the labels and taints the instance's
+     * user data names, and runs its pods. An instance whose agent runs already, as on a replay after a restart, is left
+     * as it is.
+     */
+    void startK3sAgentWorker(Cluster cluster, String serverContainerId, Instance instance) throws Exception {
+        String workerId = instance.getDockerContainerId();
+        if (workerId == null || workerId.isBlank()) {
+            // a launch whose container is not up yet: the join fails, and the poller joins the instance again
+            throw new IllegalStateException("instance " + instance.getInstanceId() + " has no container to run a k3s agent in yet");
+        }
+        if (execInContainerForResult(workerId, EksK3sAgent.runningCommand(), 15).exitCode() == 0) {
+            return;
+        }
+        DockerClient docker = lifecycleManager.getDockerClient();
+        // a kubelet needs a privileged container: said before 230 MB are copied into one that cannot run it
+        InspectContainerResponse workerInspect = docker.inspectContainerCmd(workerId).exec();
+        if (workerInspect.getHostConfig() == null || !Boolean.TRUE.equals(workerInspect.getHostConfig().getPrivileged())) {
+            throw new IllegalStateException("the container of instance " + instance.getInstanceId() + " is not privileged: "
+                    + "set FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES=true and keep "
+                    + "FLOCI_NETWORK_SECURITY_GROUP_ENFORCEMENT_ENABLED off, or an agent cannot run in it");
+        }
+        requireExec(workerId, EksK3sAgent.prepareCommand(), "prepare the instance");
+
+        if (execInContainerForResult(workerId, EksK3sAgent.binaryPresentCommand(), 15).exitCode() != 0) {
+            RetryingTarCopier.copyStreamed(docker, workerId, EksK3sAgent.BINARY_DIR, "k3s", out -> {
+                try (InputStream tar = docker.copyArchiveFromContainerCmd(serverContainerId, EksK3sAgent.SOURCE_DIR).exec()) {
+                    tar.transferTo(out);
+                }
+            }, RetryingTarCopier.DEFAULT_MAX_ATTEMPTS, archiveRetryBackoffMillis);
+            requireExec(workerId, EksK3sAgent.markCopiedCommand(), "mark the copy of the node's userland as complete");
+        }
+        String registries = startingRegistriesYaml(cluster);
+        if (registries != null) {
+            RetryingTarCopier.copyBytes(docker, workerId, "/etc", REGISTRIES_TAR_ENTRY,
+                    registries.getBytes(StandardCharsets.UTF_8), 0644, RetryingTarCopier.DEFAULT_MAX_ATTEMPTS,
+                    archiveRetryBackoffMillis);
+        }
+
+        // The node's flannel tunnels over its address on the network that is not a VPC's, which the agent must reach: the
+        // instance joins that network. The node reaches the agent over the VPC's, where both are.
+        Map<String, ContainerNetwork> serverNetworks = docker.inspectContainerCmd(serverContainerId).exec()
+                .getNetworkSettings().getNetworks();
+        if (serverNetworks == null || serverNetworks.isEmpty()) {
+            throw new IllegalStateException("the cluster's node is on no Docker network an agent could join it over");
+        }
+        String network = serverNetworks.keySet().stream().sorted()
+                .filter(name -> !name.startsWith(EksK3sAgent.VPC_NETWORK_PREFIX)).findFirst()
+                .orElse(serverNetworks.keySet().stream().sorted().findFirst().orElseThrow());
+        String serverIp = serverNetworks.get(network).getIpAddress();
+        if (!network.startsWith(EksK3sAgent.VPC_NETWORK_PREFIX) && !docker.inspectContainerCmd(workerId).exec()
+                .getNetworkSettings().getNetworks().containsKey(network)) {
+            docker.connectToNetworkCmd().withContainerId(workerId).withNetworkId(network).exec();
+        }
+
+        ContainerExec.Result token = execInContainerForResult(serverContainerId,
+                new String[]{"cat", EksK3sAgent.NODE_TOKEN_PATH}, 15);
+        if (token.exitCode() != 0 || token.stdout() == null || token.stdout().isBlank()) {
+            throw new IllegalStateException("could not read the node token of the cluster: " + token.summary());
+        }
+
+        String region = instance.getRegion() != null ? instance.getRegion() : clusterRegion(cluster);
+        String az = instance.getPlacement() != null && instance.getPlacement().getAvailabilityZone() != null
+                ? instance.getPlacement().getAvailabilityZone() : AvailabilityZones.first(region);
+        String instanceType = instance.getInstanceType() != null ? instance.getInstanceType() : DEFAULT_NODE_INSTANCE_TYPE;
+        Map<String, String> labels = new LinkedHashMap<>();
+        EksBootstrapUserData.nodeLabels(instance.getUserData()).forEach((key, value) -> {
+            if (EksK3sAgent.kubeletMayLabel(key)) {
+                labels.put(key, value);
+            } else {
+                // the kubelet refuses to start with a label of a restricted namespace, as on EKS
+                LOG.warnv("Instance {0}: the label {1} is of a namespace a kubelet refuses; its node does not get it",
+                        instance.getInstanceId(), key);
+            }
+        });
+        labels.put("topology.kubernetes.io/zone", az);
+        labels.put("topology.kubernetes.io/region", region);
+        labels.put("node.kubernetes.io/instance-type", instanceType);
+        EksK3sAgent.Join join = new EksK3sAgent.Join("https://" + serverIp + ":" + K3S_API_SERVER_PORT,
+                token.stdout().trim(), deriveInstanceNodeName(instance, region), instance.getPrivateIpAddress(),
+                deriveInstanceNodeProviderId(instance, region), labels,
+                EksBootstrapUserData.registerWithTaints(instance.getUserData()));
+        requireExec(workerId, EksK3sAgent.startCommand(join), "start the k3s agent");
+
+        // An agent that ends at once (no privilege, no cgroups) is reported with what it logged, not left to time out.
+        awaitK3sAgentSettle();
+        if (execInContainerForResult(workerId, EksK3sAgent.runningCommand(), 15).exitCode() != 0) {
+            ContainerExec.Result log = execInContainerForResult(workerId, EksK3sAgent.logTailCommand(), 15);
+            throw new IllegalStateException("the k3s agent of instance " + instance.getInstanceId()
+                    + " ended at once (is FLOCI_SERVICES_EC2_ALLOW_PRIVILEGED_INSTANCES on?): " + log.stdout());
+        }
+        LOG.infov("Started a k3s agent for instance {0} in cluster {1} as node {2}",
+                instance.getInstanceId(), cluster.getName(), join.nodeName());
+    }
+
+    void awaitK3sAgentSettle() throws InterruptedException {
+        Thread.sleep(K3S_AGENT_SETTLE_MILLIS);
+    }
+
+    private void requireExec(String containerId, String[] command, String what) {
+        ContainerExec.Result result = execInContainerForResult(containerId, command, 30);
+        if (result.exitCode() != 0) {
+            throw new IllegalStateException("could not " + what + ": " + result.summary());
+        }
+    }
+
     private static final class NodeRegistrationFailure extends IllegalStateException {
         private final boolean createdNode;
 
@@ -5433,6 +5563,17 @@ public class EksClusterManager
     private void registerNodeInCluster(Cluster cluster, String containerId, Instance instance) {
         if (kubeletRegistersNode(instance)) {
             // Do not race the guest kubelet with a status-less Node or synthetic Ready status.
+            return;
+        }
+        if (runsK3sAgent(instance)) {
+            // A k3s agent registers its own node and runs its pods: no Node object of Floci's own.
+            try {
+                startK3sAgentWorker(cluster, containerId, instance);
+            } catch (Exception e) {
+                LOG.warnv("Failed to start a k3s agent for instance {0} in cluster {1}: {2}",
+                        instance.getInstanceId(), cluster.getName(), e.getMessage());
+                throw new NodeRegistrationFailure(false, e);
+            }
             return;
         }
         String region = instance.getRegion() != null ? instance.getRegion() : clusterRegion(cluster);

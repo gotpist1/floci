@@ -10,7 +10,8 @@ import jakarta.interceptor.Interceptor;
 
 /**
  * Refuses to start Floci with an invalid {@code floci.services.eks.endpoint-host}, or, with the VPC pod network on, a
- * {@code floci.services.eks.vpc-pod-prefixes} out of range. Checked once here, before persisted clusters are restored,
+ * {@code floci.services.eks.vpc-pod-prefixes} out of range, or a {@code floci.services.eks.worker-nodes} that is unknown
+ * or that the pod network does not allow. Checked once here, before persisted clusters are restored,
  * so a typo stops the boot instead of failing every cluster on restore. Metadata-only EKS (disabled or mock) never uses
  * the settings, so they are not checked there.
  */
@@ -31,6 +32,25 @@ public class EksStartupValidator {
         if (config.services().eks().enabled() && !config.services().eks().mock()) {
             EksClusterManager.endpointHostFrom(config.services().eks().endpointHost());
             requireVpcPodPrefixes(config.services().eks());
+            requireWorkerNodes(config.services().eks(), config.services().ec2());
+        }
+    }
+
+    /** A known way to make a joined instance a node, and, for a k3s agent, the pod network it shares with the node. */
+    static void requireWorkerNodes(EmulatorConfig.EksServiceConfig eks, EmulatorConfig.Ec2ServiceConfig ec2) {
+        String mode = eks.workerNodes();
+        if (!EksK3sAgent.SYNTHETIC.equals(mode) && !EksK3sAgent.K3S_AGENT.equals(mode)) {
+            throw new IllegalArgumentException("floci.services.eks.worker-nodes must be " + EksK3sAgent.SYNTHETIC
+                    + " or " + EksK3sAgent.K3S_AGENT + ", not " + mode);
+        }
+        if (EksK3sAgent.K3S_AGENT.equals(mode) && eks.vpcPodNetwork()) {
+            throw new IllegalArgumentException("floci.services.eks.worker-nodes=" + EksK3sAgent.K3S_AGENT
+                    + " needs floci.services.eks.vpc-pod-network off: a k3s agent uses the pod network of k3s, and the VPC "
+                    + "pod network is the cluster node's alone");
+        }
+        if (EksK3sAgent.K3S_AGENT.equals(mode) && !ec2.allowPrivilegedInstances()) {
+            throw new IllegalArgumentException("floci.services.eks.worker-nodes=" + EksK3sAgent.K3S_AGENT
+                    + " needs floci.services.ec2.allow-privileged-instances on: a kubelet runs in a privileged container");
         }
     }
 
